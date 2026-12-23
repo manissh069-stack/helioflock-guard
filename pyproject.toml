@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "helioflock-guard"
+version = "0.4.5"
+description = "Zero-signup GPU preflight gate (GO/WARN/BLOCK), checkpoint SHA-256 verifier, and safe idle-pod watchdog"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = ["httpx>=0.27.0"]
+
+[project.scripts]
+helioflock-guard = "helioflock_guard.cli:main"
