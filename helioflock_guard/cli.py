@@ -436,7 +436,7 @@ def main() -> int:
         if local["found"]:
             if local["total_vram_gb"] < d["vram_needed_gb"]:
                 verdict = "BLOCK (FAIL_CLOSED: LOCAL VRAM TOO SMALL)"
-            elif any("5090" in g or "B200" in g or "PRO 6000" in g for g in local["gpus"]) and 0 < local["cuda"] < 12.8:
+            elif local["cuda"] is not None and any("5090" in g or "B200" in g or "PRO 6000" in g for g in local["gpus"]) and 0 < local["cuda"] < 12.8:
                 verdict = "BLOCK (BLACKWELL NEEDS CUDA >= 12.8)"
         top = d["top_picks"][0]
         summary = {

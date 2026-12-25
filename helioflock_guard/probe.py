@@ -166,7 +166,7 @@ def run_nvidia_smi_probe(timeout_s: float) -> RawProbeResult:
             text=True,
             timeout=min(timeout_s, 2.0),
         )
-        m = re.search(r"CUDA Version:\s*([\d.]+)", header_out)
+        m = re.search(r"CUDA(?:\s+UMD)?\s+Version:\s*([\d.]+)", header_out)
         if m:
             cuda_ver = float(m.group(1))
     except Exception:
@@ -319,7 +319,7 @@ def snapshot_to_legacy_dict(snap: ProbeSnapshot) -> dict:
         "is_kept_fallback": snap.is_kept_fallback,
         "gpus": gpus,
         "total_vram_gb": total_gb,
-        "cuda": snap.cuda_version or 0.0,
+        "cuda": snap.cuda_version,
         "driver_version": report_meta["driver_version"],
         "driver_verified": report_meta["driver_verified"],
         "max_util": max(utils) if utils else None,
