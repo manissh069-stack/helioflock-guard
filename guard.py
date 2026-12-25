@@ -1,20 +1,22 @@
-
-### 3. Replace Root `guard.py` (Synced With V4.5 3-Axis Classifier + SHA-256)
-
 """
-HelioFlock IdleGuard V4.5 — Zero-Signup Pod Watchdog & 3-Axis Stall Classifier
-MIT License | shell=False | Zero outbound data unless --consent-telemetry is passed.
+HelioFlock IdleGuard V4.5 - Zero-Signup Pod Watchdog, Static/Live Telemetry & 3-Axis Stall Classifier
+MIT License | shell=False | Read-only default | Zero outbound data unless --consent-telemetry is passed.
 """
 import argparse
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
 import os
 import shutil
 import subprocess
+import threading
 import time
+from typing import Callable, Optional
 import urllib.request
+
+DEFAULT_PROBE_TIMEOUT_S = 5.0
 
 
 class GuardState(str, Enum):
@@ -22,6 +24,7 @@ class GuardState(str, Enum):
     IO_BOUND_SLOW = "io_bound_slow"
     SPIN_WAIT_SUSPECTED = "spin_wait_suspected"
     POISONED_ZOMBIE_GROUP = "poisoned_zombie_group"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     IDLE_COMPLETE = "idle_complete"
     NEEDS_HUMAN = "needs_human"
 
@@ -50,6 +53,230 @@ class GuardSignals:
     health_ok: bool = True
     peer_heartbeat_ok: bool = True
     stall_seconds: int = 0
+    stale_metrics: bool = False
+
+
+@dataclass(frozen=True)
+class TelemetrySnapshot:
+    status: str  # "fresh" | "kept_fallback" | "unavailable"
+    is_kept_fallback: bool
+    driver_version: Optional[str]
+    gpu_names: tuple[str, ...]
+    total_vram_mb: int
+    free_vram_mb: Optional[int]
+    utilization_pct: Optional[float]
+    power_w: Optional[float]
+    read_at: str
+    devices_read_at: Optional[str]
+    staleness_age_s: Optional[float]
+    evidence_reason: str
+
+    def to_report_metadata(self) -> dict:
+        verified = self.status == "fresh" and not self.is_kept_fallback and self.driver_version is not None
+        return {
+            "driver_version": self.driver_version if verified else None,
+            "driver_verified": verified,
+            "is_kept_fallback": self.is_kept_fallback,
+            "staleness_age_s": self.staleness_age_s,
+            "devices_read_at": self.devices_read_at,
+            "read_at": self.read_at,
+            "evidence_reason": self.evidence_reason,
+        }
+
+
+class TelemetryCache:
+    """In-memory only static-vs-live cache (survives timeouts only; drops on real errors)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._has_cache = False
+        self._driver: Optional[str] = None
+        self._gpu_names: tuple[str, ...] = ()
+        self._total_vram_mb = 0
+        self._devices_read_at_iso: Optional[str] = None
+        self._devices_read_mono: Optional[float] = None
+
+    def read(
+        self,
+        runner: Optional[Callable[[float], dict]] = None,
+        timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+        parent_deadline_mono: Optional[float] = None,
+    ) -> TelemetrySnapshot:
+        effective = timeout_s
+        exhausted = False
+        if parent_deadline_mono is not None:
+            rem = parent_deadline_mono - time.monotonic()
+            if rem <= 0:
+                exhausted = True
+                effective = 0.001
+            else:
+                effective = min(timeout_s, rem)
+
+        with self._lock:
+            self._seq += 1
+            my_seq = self._seq
+
+        probe_fn = runner or _run_raw_nvidia_smi
+        if exhausted:
+            raw = None
+            err: Optional[BaseException] = TimeoutError("parent_budget_exhausted")
+        else:
+            try:
+                raw = probe_fn(effective)
+                err = None
+            except BaseException as exc:  # noqa: BLE001
+                raw = None
+                err = exc
+
+        now_mono = time.monotonic()
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        with self._lock:
+            is_latest = my_seq == self._seq
+            if err is None and raw and raw.get("gpu_names"):
+                if is_latest:
+                    self._has_cache = True
+                    self._driver = raw.get("driver_version")
+                    self._gpu_names = tuple(raw["gpu_names"])
+                    self._total_vram_mb = int(raw.get("total_vram_mb", 0))
+                    self._devices_read_at_iso = now_iso
+                    self._devices_read_mono = now_mono
+                return TelemetrySnapshot(
+                    status="fresh",
+                    is_kept_fallback=False,
+                    driver_version=raw.get("driver_version"),
+                    gpu_names=tuple(raw["gpu_names"]),
+                    total_vram_mb=int(raw.get("total_vram_mb", 0)),
+                    free_vram_mb=raw.get("free_vram_mb"),
+                    utilization_pct=raw.get("utilization_pct"),
+                    power_w=raw.get("power_w"),
+                    read_at=now_iso,
+                    devices_read_at=now_iso,
+                    staleness_age_s=0.0,
+                    evidence_reason="probe_ok",
+                )
+
+            is_timeout = isinstance(err, (subprocess.TimeoutExpired, TimeoutError))
+            if is_timeout and self._has_cache and self._devices_read_mono is not None:
+                age_s = round(max(0.0, now_mono - self._devices_read_mono), 3)
+                return TelemetrySnapshot(
+                    status="kept_fallback",
+                    is_kept_fallback=True,
+                    driver_version=self._driver,
+                    gpu_names=self._gpu_names,
+                    total_vram_mb=self._total_vram_mb,
+                    free_vram_mb=None,
+                    utilization_pct=None,
+                    power_w=None,
+                    read_at=now_iso,
+                    devices_read_at=self._devices_read_at_iso,
+                    staleness_age_s=age_s,
+                    evidence_reason="probe_timeout_kept_static_identity",
+                )
+
+            if is_latest:
+                self._has_cache = False
+                self._driver = None
+                self._gpu_names = ()
+                self._total_vram_mb = 0
+                self._devices_read_at_iso = None
+                self._devices_read_mono = None
+
+            return TelemetrySnapshot(
+                status="unavailable",
+                is_kept_fallback=False,
+                driver_version=None,
+                gpu_names=(),
+                total_vram_mb=0,
+                free_vram_mb=None,
+                utilization_pct=None,
+                power_w=None,
+                read_at=now_iso,
+                devices_read_at=None,
+                staleness_age_s=None,
+                evidence_reason="probe_timeout_cold_start_unknown" if is_timeout else "probe_failed_cache_invalidated",
+            )
+
+
+_TELEMETRY_CACHE = TelemetryCache()
+
+
+def _run_raw_nvidia_smi(timeout_s: float) -> dict:
+    out = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,memory.total,memory.free,utilization.gpu,power.draw,driver_version",
+            "--format=csv,noheader,nounits",
+        ],
+        shell=False,
+        text=True,
+        timeout=timeout_s,
+    )
+    names, total_mb, free_mb_list, utils, pwrs = [], 0, [], [], []
+    driver_ver = None
+    for line in out.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 6 or not parts[0]:
+            continue
+        names.append(parts[0])
+        total_mb += int(float(parts[1]))
+        if parts[2].replace(".", "", 1).isdigit():
+            free_mb_list.append(int(float(parts[2])))
+        if parts[3].replace(".", "", 1).isdigit():
+            utils.append(float(parts[3]))
+        if parts[4].replace(".", "", 1).isdigit():
+            pwrs.append(float(parts[4]))
+        if parts[5] and parts[5] not in ("[N/A]", "N/A"):
+            driver_ver = parts[5]
+    if not names:
+        raise ValueError("nvidia-smi returned empty device list")
+    return {
+        "gpu_names": names,
+        "total_vram_mb": total_mb,
+        "free_vram_mb": sum(free_mb_list) if free_mb_list else None,
+        "utilization_pct": max(utils) if utils else None,
+        "power_w": (sum(pwrs) / len(pwrs)) if pwrs else None,
+        "driver_version": driver_ver,
+    }
+
+
+def classify_with_confidence(
+    sig: GuardSignals,
+    idle_grace_seconds: int,
+    auto_stop_enabled: bool,
+    stall_snapshot_s: int = 45,
+    stall_fence_s: int = 180,
+) -> tuple[GuardState, GuardDecision, str]:
+    if sig.stale_metrics and sig.compute_delta <= 0:
+        return GuardState.INSUFFICIENT_EVIDENCE, GuardDecision.NEEDS_HUMAN, "insufficient_evidence"
+
+    if sig.health_ok and not sig.peer_heartbeat_ok and sig.compute_delta <= 0 and sig.io_delta_bytes <= 0:
+        if sig.stall_seconds >= stall_fence_s:
+            return GuardState.POISONED_ZOMBIE_GROUP, GuardDecision.REQUEST_FENCE_OR_ABORT, "confirmed_cause"
+        return GuardState.POISONED_ZOMBIE_GROUP, GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT, "probable_cause"
+
+    power_ratio = (sig.power_draw_w / sig.active_power_baseline_w) if sig.active_power_baseline_w > 0 else 1.0
+    if sig.gpu_utilization >= 90.0 and power_ratio <= 0.48 and sig.compute_delta <= 0 and sig.io_delta_bytes <= 0:
+        if sig.stall_seconds >= stall_fence_s:
+            return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.REQUEST_FENCE_OR_ABORT, "probable_cause"
+        if sig.stall_seconds >= stall_snapshot_s:
+            return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT, "probable_cause"
+        return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.KEEP_RUNNING, "probable_cause"
+
+    if sig.compute_delta <= 0 and sig.io_delta_bytes > 0:
+        return GuardState.IO_BOUND_SLOW, GuardDecision.KEEP_RUNNING, "confirmed_cause"
+
+    if sig.process_alive or sig.checkpoint_in_progress:
+        return GuardState.HEALTHY_COMPUTE, GuardDecision.KEEP_RUNNING, "confirmed_cause"
+
+    if not sig.workload_reports_complete or not sig.checkpoint_verified or not auto_stop_enabled:
+        return GuardState.NEEDS_HUMAN, GuardDecision.NEEDS_HUMAN, "insufficient_evidence"
+
+    if sig.idle_seconds < idle_grace_seconds:
+        return GuardState.IDLE_COMPLETE, GuardDecision.KEEP_RUNNING, "confirmed_cause"
+
+    return GuardState.IDLE_COMPLETE, GuardDecision.REQUEST_STOP, "confirmed_cause"
 
 
 def classify_stall_and_decide(
@@ -59,32 +286,8 @@ def classify_stall_and_decide(
     stall_snapshot_s: int = 45,
     stall_fence_s: int = 180,
 ) -> tuple[GuardState, GuardDecision]:
-    if sig.health_ok and not sig.peer_heartbeat_ok and sig.compute_delta <= 0 and sig.io_delta_bytes <= 0:
-        if sig.stall_seconds >= stall_fence_s:
-            return GuardState.POISONED_ZOMBIE_GROUP, GuardDecision.REQUEST_FENCE_OR_ABORT
-        return GuardState.POISONED_ZOMBIE_GROUP, GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT
-
-    power_ratio = (sig.power_draw_w / sig.active_power_baseline_w) if sig.active_power_baseline_w > 0 else 1.0
-    if sig.gpu_utilization >= 90.0 and power_ratio <= 0.48 and sig.compute_delta <= 0 and sig.io_delta_bytes <= 0:
-        if sig.stall_seconds >= stall_fence_s:
-            return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.REQUEST_FENCE_OR_ABORT
-        if sig.stall_seconds >= stall_snapshot_s:
-            return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT
-        return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.KEEP_RUNNING
-
-    if sig.compute_delta <= 0 and sig.io_delta_bytes > 0:
-        return GuardState.IO_BOUND_SLOW, GuardDecision.KEEP_RUNNING
-
-    if sig.process_alive or sig.checkpoint_in_progress:
-        return GuardState.HEALTHY_COMPUTE, GuardDecision.KEEP_RUNNING
-
-    if not sig.workload_reports_complete or not sig.checkpoint_verified or not auto_stop_enabled:
-        return GuardState.NEEDS_HUMAN, GuardDecision.NEEDS_HUMAN
-
-    if sig.idle_seconds < idle_grace_seconds:
-        return GuardState.IDLE_COMPLETE, GuardDecision.KEEP_RUNNING
-
-    return GuardState.IDLE_COMPLETE, GuardDecision.REQUEST_STOP
+    state, decision, _ = classify_with_confidence(sig, idle_grace_seconds, auto_stop_enabled, stall_snapshot_s, stall_fence_s)
+    return state, decision
 
 
 def decide_guard_action(signals: GuardSignals, idle_grace_seconds: int, auto_stop_enabled: bool) -> GuardDecision:
@@ -131,20 +334,15 @@ def verify_checkpoint_dir(ckpt_dir: str, r2_bucket: str = "", job_id: str = "") 
     return True, f"{os.path.basename(best_path)} ({local_size}B, sha256:{digest_short})"
 
 
+def get_gpu_telemetry_snapshot(parent_deadline_mono: Optional[float] = None) -> TelemetrySnapshot:
+    return _TELEMETRY_CACHE.read(timeout_s=DEFAULT_PROBE_TIMEOUT_S, parent_deadline_mono=parent_deadline_mono)
+
+
 def get_gpu_telemetry() -> tuple[float, float]:
-    try:
-        out = subprocess.check_output(["nvidia-smi", "--query-gpu=utilization.gpu,power.draw", "--format=csv,noheader,nounits"], shell=False, text=True, timeout=5)
-        utils, pwrs = [], []
-        for line in out.strip().splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 2:
-                if parts[0].replace(".", "", 1).isdigit():
-                    utils.append(float(parts[0]))
-                if parts[1].replace(".", "", 1).isdigit():
-                    pwrs.append(float(parts[1]))
-        return (max(utils) if utils else 0.0), (sum(pwrs) / len(pwrs) if pwrs else 0.0)
-    except Exception:
+    snap = get_gpu_telemetry_snapshot()
+    if snap.utilization_pct is None or snap.power_w is None:
         return -1.0, 0.0
+    return snap.utilization_pct, snap.power_w
 
 
 def training_process_alive(pattern: str) -> bool:
@@ -212,33 +410,44 @@ def main():
     print(f"[IdleGuard V4.5] Watching GPU (<{args.threshold}% for {args.idle_mins}m, auto_stop={args.allow_stop})", flush=True)
 
     while True:
-        util, pwr = get_gpu_telemetry()
+        snap = get_gpu_telemetry_snapshot()
+        util = snap.utilization_pct if snap.utilization_pct is not None else -1.0
+        pwr = snap.power_w if snap.power_w is not None else 0.0
+        stale = snap.status != "fresh"
         alive = training_process_alive(args.process_pattern)
         ckpt_busy = os.path.exists(args.lock_file)
         done = os.path.exists(args.done_flag) if args.done_flag else True
         ckpt_ok, ckpt_info = verify_checkpoint_dir(args.checkpoint_dir, args.r2_bucket, args.job_id)
 
-        idle_seconds = (idle_seconds + 30) if (0.0 <= util < args.threshold and not alive) else 0
-        stall_seconds = (stall_seconds + 30) if (util >= 90.0 and args.active_power_w > 0 and pwr <= 0.48 * args.active_power_w) else 0
+        idle_seconds = (idle_seconds + 30) if (not stale and 0.0 <= util < args.threshold and not alive) else 0
+        stall_seconds = (stall_seconds + 30) if (not stale and util >= 90.0 and args.active_power_w > 0 and pwr <= 0.48 * args.active_power_w) else 0
 
-        state, decision = classify_stall_and_decide(
-            GuardSignals(util, alive, ckpt_busy, done, idle_seconds, ckpt_ok, pwr, args.active_power_w, 1.0 if alive else 0.0, 0.0, True, True, stall_seconds),
+        state, decision, conf = classify_with_confidence(
+            GuardSignals(util, alive, ckpt_busy, done, idle_seconds, ckpt_ok, pwr, args.active_power_w, 1.0 if alive else 0.0, 0.0, True, True, stall_seconds, stale_metrics=stale),
             args.idle_mins * 60, args.allow_stop,
         )
-        print(f"[IdleGuard V4.5] state={state.value} util={util}% pwr={pwr}W ckpt={ckpt_info} -> {decision.value}", flush=True)
+        print(f"[IdleGuard V4.5] state={state.value} conf={conf} util={util}% pwr={pwr}W stale={stale} ckpt={ckpt_info} -> {decision.value}", flush=True)
 
         if decision in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
             actual_hrs = round((time.time() - start_ts) / 3600.0, 2)
-            receipt = {"state": state.value, "decision": decision.value, "checkpoint": ckpt_info, "actual_hours": actual_hrs, "estimated_overnight_saved_usd": round(args.hourly_rate * 8.0, 2)}
+            receipt = {
+                "state": state.value,
+                "decision": decision.value,
+                "confidence_tier": conf,
+                "checkpoint": ckpt_info,
+                "actual_hours": actual_hrs,
+                "telemetry_meta": snap.to_report_metadata(),
+                "estimated_overnight_saved_usd": round(args.hourly_rate * 8.0, 2),
+            }
             if args.output:
                 with open(args.output, "w", encoding="utf-8") as f:
                     json.dump(receipt, f, indent=2)
             if args.consent_telemetry and api_key:
                 crash = "other" if state == GuardState.SPIN_WAIT_SUSPECTED else "none"
                 report_consented_outcome(args.server, api_key, args.model_size, args.task_type, args.gpu_name, args.predicted_hours, actual_hrs, args.hourly_rate, args.boot_seconds, crash)
-            send_webhook(args.webhook, f"[HelioFlock IdleGuard] {state.value} ({ckpt_info}). Action={decision.value}.")
+            send_webhook(args.webhook, f"[HelioFlock IdleGuard] {state.value} ({conf}, {ckpt_info}). Action={decision.value}.")
             pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
-            if not args.dry_run and pod_id and shutil.which("runpodctl"):
+            if args.allow_stop and not args.dry_run and pod_id and shutil.which("runpodctl"):
                 subprocess.run(["runpodctl", "stop", "pod", pod_id], shell=False, check=False)
             break
         elif decision == GuardDecision.NEEDS_HUMAN and idle_seconds == 30:

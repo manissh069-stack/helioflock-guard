@@ -1,0 +1,333 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import re
+import subprocess
+import threading
+import time
+from typing import Callable, Optional
+
+DEFAULT_PROBE_TIMEOUT_S = 5.0
+DEFAULT_DOCTOR_BUDGET_S = 10.0
+
+
+@dataclass(frozen=True)
+class LiveMetrics:
+    free_vram_mb: Optional[int] = None
+    utilization_pct: Optional[float] = None
+    power_w: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class GPUDevice:
+    index: int
+    name: str
+    total_vram_mb: int
+    live: LiveMetrics = field(default_factory=LiveMetrics)
+
+
+@dataclass(frozen=True)
+class RawProbeResult:
+    driver_version: str
+    cuda_version: Optional[float]
+    devices: tuple[GPUDevice, ...]
+
+
+@dataclass(frozen=True)
+class ProbeSnapshot:
+    status: str  # "fresh" | "kept_fallback" | "unavailable"
+    is_kept_fallback: bool
+    driver_version: Optional[str]
+    cuda_version: Optional[float]
+    devices: tuple[GPUDevice, ...]
+    read_at: str
+    devices_read_at: Optional[str]
+    staleness_age_s: Optional[float]
+    evidence_reason: str
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["devices"] = [asdict(dev) for dev in self.devices]
+        return d
+
+
+@dataclass(frozen=True)
+class PersistentReportMetadata:
+    """Prevents #560/#699 stale metadata poisoning in permanent bench/report records."""
+
+    driver_version: Optional[str]
+    driver_verified: bool
+    is_kept_fallback: bool
+    staleness_age_s: Optional[float]
+    devices_read_at: Optional[str]
+    read_at: str
+    evidence_reason: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def build_persistent_report_metadata(snap: ProbeSnapshot) -> PersistentReportMetadata:
+    verified_fresh = (
+        snap.status == "fresh"
+        and not snap.is_kept_fallback
+        and snap.driver_version is not None
+    )
+    return PersistentReportMetadata(
+        driver_version=snap.driver_version if verified_fresh else None,
+        driver_verified=verified_fresh,
+        is_kept_fallback=snap.is_kept_fallback,
+        staleness_age_s=snap.staleness_age_s,
+        devices_read_at=snap.devices_read_at,
+        read_at=snap.read_at,
+        evidence_reason=snap.evidence_reason,
+    )
+
+
+def clamp_age_seconds(read_at_ts: float, devices_read_at_ts: float) -> float:
+    """Clamp negative durations caused by overlapping probes or wall-clock drift."""
+    return round(max(0.0, float(read_at_ts) - float(devices_read_at_ts)), 3)
+
+
+def format_age_duration(age_s: Optional[float]) -> str:
+    if age_s is None:
+        return "unknown"
+    clamped = max(0.0, float(age_s))
+    return f"{clamped:.1f}s"
+
+
+def _utc_iso(ts: Optional[float] = None) -> str:
+    dt = datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc)
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _parse_float(val: str) -> Optional[float]:
+    cleaned = val.strip()
+    if cleaned in ("", "[N/A]", "N/A", "[Not Supported]"):
+        return None
+    return float(cleaned)
+
+
+def _parse_int(val: str) -> Optional[int]:
+    parsed = _parse_float(val)
+    return None if parsed is None else int(parsed)
+
+
+def run_nvidia_smi_probe(timeout_s: float) -> RawProbeResult:
+    """Read-only nvidia-smi probe (5 s default cap; bounded by parent budget)."""
+    q = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,name,memory.total,memory.free,utilization.gpu,power.draw,driver_version",
+            "--format=csv,noheader,nounits",
+        ],
+        shell=False,
+        text=True,
+        timeout=timeout_s,
+    )
+    devices: list[GPUDevice] = []
+    driver_version: Optional[str] = None
+    for line in q.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 7:
+            raise ValueError(f"Unexpected nvidia-smi column count: {len(parts)}")
+        idx = int(parts[0])
+        name = parts[1]
+        total_mb = _parse_int(parts[2])
+        if total_mb is None or total_mb <= 0 or not name:
+            raise ValueError("Invalid GPU identity row from nvidia-smi")
+        free_mb = _parse_int(parts[3])
+        util = _parse_float(parts[4])
+        power = _parse_float(parts[5])
+        drv = parts[6].strip()
+        if drv and drv not in ("[N/A]", "N/A"):
+            driver_version = drv
+        devices.append(
+            GPUDevice(
+                index=idx,
+                name=name,
+                total_vram_mb=total_mb,
+                live=LiveMetrics(free_vram_mb=free_mb, utilization_pct=util, power_w=power),
+            )
+        )
+
+    if not devices or not driver_version:
+        raise ValueError("nvidia-smi returned empty device list or missing driver_version")
+
+    cuda_ver: Optional[float] = None
+    try:
+        header_out = subprocess.check_output(
+            ["nvidia-smi"],
+            shell=False,
+            text=True,
+            timeout=min(timeout_s, 2.0),
+        )
+        m = re.search(r"CUDA Version:\s*([\d.]+)", header_out)
+        if m:
+            cuda_ver = float(m.group(1))
+    except Exception:
+        cuda_ver = None
+
+    return RawProbeResult(
+        driver_version=driver_version,
+        cuda_version=cuda_ver,
+        devices=tuple(devices),
+    )
+
+
+class ProbeCache:
+    """
+    In-memory static-vs-live GPU telemetry cache.
+    - Cold start stays unknown/unavailable (no disk persistence across restarts).
+    - Keeps static GPU identity across timeouts only (live fields nulled).
+    - Drops cache immediately on real errors (missing binary, non-zero exit, parse error, empty list).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._has_cache = False
+        self._cached_driver: Optional[str] = None
+        self._cached_cuda: Optional[float] = None
+        self._cached_devices: tuple[GPUDevice, ...] = ()
+        self._devices_read_at_iso: Optional[str] = None
+        self._devices_read_mono: Optional[float] = None
+
+    def probe(
+        self,
+        runner: Callable[[float], RawProbeResult] = run_nvidia_smi_probe,
+        *,
+        probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+        parent_deadline_monotonic: Optional[float] = None,
+    ) -> ProbeSnapshot:
+        effective_timeout = probe_timeout_s
+        budget_exhausted = False
+        if parent_deadline_monotonic is not None:
+            remaining = parent_deadline_monotonic - time.monotonic()
+            if remaining <= 0:
+                budget_exhausted = True
+                effective_timeout = 0.001
+            else:
+                effective_timeout = min(probe_timeout_s, remaining)
+
+        with self._lock:
+            self._seq += 1
+            my_seq = self._seq
+
+        if budget_exhausted:
+            raw = None
+            err: Optional[BaseException] = TimeoutError("parent_check_budget_exhausted")
+        else:
+            try:
+                raw = runner(effective_timeout)
+                err = None
+            except BaseException as exc:  # noqa: BLE001
+                raw = None
+                err = exc
+
+        now_mono = time.monotonic()
+        now_iso = _utc_iso()
+
+        with self._lock:
+            is_latest = my_seq == self._seq
+
+            if err is None and raw is not None and len(raw.devices) > 0:
+                static_only = tuple(
+                    GPUDevice(
+                        index=d.index,
+                        name=d.name,
+                        total_vram_mb=d.total_vram_mb,
+                        live=LiveMetrics(),  # live fields cleared in static cache
+                    )
+                    for d in raw.devices
+                )
+                if is_latest:
+                    self._has_cache = True
+                    self._cached_driver = raw.driver_version
+                    self._cached_cuda = raw.cuda_version
+                    self._cached_devices = static_only
+                    self._devices_read_at_iso = now_iso
+                    self._devices_read_mono = now_mono
+                return ProbeSnapshot(
+                    status="fresh",
+                    is_kept_fallback=False,
+                    driver_version=raw.driver_version,
+                    cuda_version=raw.cuda_version,
+                    devices=raw.devices,
+                    read_at=now_iso,
+                    devices_read_at=now_iso,
+                    staleness_age_s=0.0,
+                    evidence_reason="probe_ok",
+                )
+
+            is_timeout = isinstance(err, (subprocess.TimeoutExpired, TimeoutError))
+            if is_timeout and self._has_cache and self._devices_read_mono is not None:
+                age_s = clamp_age_seconds(now_mono, self._devices_read_mono)
+                return ProbeSnapshot(
+                    status="kept_fallback",
+                    is_kept_fallback=True,
+                    driver_version=self._cached_driver,
+                    cuda_version=self._cached_cuda,
+                    devices=self._cached_devices,
+                    read_at=now_iso,
+                    devices_read_at=self._devices_read_at_iso,
+                    staleness_age_s=age_s,
+                    evidence_reason="probe_timeout_kept_static_identity",
+                )
+
+            # Real fault (missing binary, non-zero exit, parse failure, empty device list): invalidate cache.
+            if is_latest:
+                self._has_cache = False
+                self._cached_driver = None
+                self._cached_cuda = None
+                self._cached_devices = ()
+                self._devices_read_at_iso = None
+                self._devices_read_mono = None
+
+            reason = "probe_timeout_cold_start_unknown" if is_timeout else f"probe_failed_cache_invalidated:{type(err).__name__ if err else 'empty_devices'}"
+            return ProbeSnapshot(
+                status="unavailable",
+                is_kept_fallback=False,
+                driver_version=None,
+                cuda_version=None,
+                devices=(),
+                read_at=now_iso,
+                devices_read_at=None,
+                staleness_age_s=None,
+                evidence_reason=reason,
+            )
+
+
+DEFAULT_PROBE_CACHE = ProbeCache()
+
+
+def snapshot_to_legacy_dict(snap: ProbeSnapshot) -> dict:
+    """Adapter for CLI preflight/watch/doctor while exposing full trust metadata."""
+    devs = snap.devices
+    gpus = [d.name for d in devs]
+    total_gb = round(sum(d.total_vram_mb for d in devs) / 1024.0, 1) if devs else 0.0
+    utils = [d.live.utilization_pct for d in devs if d.live.utilization_pct is not None]
+    powers = [d.live.power_w for d in devs if d.live.power_w is not None]
+    report_meta = build_persistent_report_metadata(snap).to_dict()
+    return {
+        "found": len(devs) > 0,
+        "status": snap.status,
+        "is_kept_fallback": snap.is_kept_fallback,
+        "gpus": gpus,
+        "total_vram_gb": total_gb,
+        "cuda": snap.cuda_version or 0.0,
+        "driver_version": report_meta["driver_version"],
+        "driver_verified": report_meta["driver_verified"],
+        "max_util": max(utils) if utils else None,
+        "avg_power_w": round(sum(powers) / len(powers), 1) if powers else None,
+        "read_at": snap.read_at,
+        "devices_read_at": snap.devices_read_at,
+        "staleness_age_s": snap.staleness_age_s,
+        "evidence_reason": snap.evidence_reason,
+        "devices": [asdict(d) for d in devs],
+        "report_metadata": report_meta,
+    }

@@ -1,17 +1,29 @@
-from typing import Optional
+from __future__ import annotations
+
 import argparse
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from enum import Enum
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
-import sys
 import time
+from typing import Optional
 import urllib.request
 import httpx
+
+from helioflock_guard.fixtures import FIXTURE_REGISTRY, list_fixtures_summary
+from helioflock_guard.probe import (
+    DEFAULT_DOCTOR_BUDGET_S,
+    DEFAULT_PROBE_CACHE,
+    DEFAULT_PROBE_TIMEOUT_S,
+    ProbeCache,
+    build_persistent_report_metadata,
+    format_age_duration,
+    run_nvidia_smi_probe,
+    snapshot_to_legacy_dict,
+)
 
 
 class GuardState(str, Enum):
@@ -19,6 +31,10 @@ class GuardState(str, Enum):
     IO_BOUND_SLOW = "io_bound_slow"
     SPIN_WAIT_SUSPECTED = "spin_wait_suspected"
     POISONED_ZOMBIE_GROUP = "poisoned_zombie_group"
+    HARNESS_BUFFER_OVERWRITE = "harness_buffer_overwrite"
+    INFERENCE_BOTTLENECK = "inference_bottleneck"
+    HARDWARE_FAILURE = "hardware_failure"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     IDLE_COMPLETE = "idle_complete"
     NEEDS_HUMAN = "needs_human"
 
@@ -33,8 +49,8 @@ class GuardDecision(str, Enum):
 
 @dataclass
 class MultiAxisSignals:
-    gpu_util_pct: float
-    power_draw_w: float
+    gpu_util_pct: Optional[float]
+    power_draw_w: Optional[float]
     active_power_baseline_w: float
     compute_delta: float
     io_delta_bytes: float
@@ -46,6 +62,145 @@ class MultiAxisSignals:
     checkpoint_verified: bool
     idle_seconds: int
     stall_seconds: int
+    # Optional workload-aware & fixture signals (appended with defaults for full backward compatibility)
+    workload_type: str = "training"  # "training" | "inference"
+    request_rate_rps: float = 0.0
+    queue_depth: int = 0
+    kv_vram_growth_mb: float = 0.0
+    stale_metrics: bool = False
+    rank_abort_detected: bool = False
+    collector_error: Optional[str] = None
+    buffer_alias_suspected: bool = False
+    hardware_fault_detected: bool = False
+
+
+def classify_with_evidence(
+    sig: MultiAxisSignals,
+    idle_grace_s: int = 900,
+    stall_snapshot_s: int = 45,
+    stall_fence_s: int = 180,
+    auto_stop: bool = False,
+) -> tuple[GuardState, GuardDecision, str, str]:
+    """Returns (state, decision, confidence_tier, evidence_reason)."""
+    if sig.collector_error:
+        return (
+            GuardState.INSUFFICIENT_EVIDENCE,
+            GuardDecision.NEEDS_HUMAN,
+            "insufficient_evidence",
+            f"audit_serialization_fault:{sig.collector_error}",
+        )
+
+    if sig.hardware_fault_detected or not sig.health_ok:
+        return (
+            GuardState.HARDWARE_FAILURE,
+            GuardDecision.REQUEST_FENCE_OR_ABORT,
+            "confirmed_cause",
+            "gpu_or_interconnect_health_abnormal",
+        )
+
+    if sig.stale_metrics or sig.gpu_util_pct is None or sig.power_draw_w is None:
+        if sig.compute_delta <= 0:
+            return (
+                GuardState.INSUFFICIENT_EVIDENCE,
+                GuardDecision.NEEDS_HUMAN,
+                "insufficient_evidence",
+                "no_progress_with_stale_or_missing_live_telemetry",
+            )
+        return (
+            GuardState.HEALTHY_COMPUTE,
+            GuardDecision.KEEP_RUNNING,
+            "probable_cause",
+            "progress_observed_despite_stale_gpu_live_metrics",
+        )
+
+    if sig.buffer_alias_suspected:
+        return (
+            GuardState.HARNESS_BUFFER_OVERWRITE,
+            GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT,
+            "probable_cause",
+            "compiled_output_buffer_aliasing_detected",
+        )
+
+    if sig.rank_abort_detected or (
+        sig.health_ok and not sig.peer_heartbeat_ok and sig.compute_delta <= 0 and sig.io_delta_bytes <= 0
+    ):
+        if sig.stall_seconds >= stall_fence_s or sig.rank_abort_detected:
+            return (
+                GuardState.POISONED_ZOMBIE_GROUP,
+                GuardDecision.REQUEST_FENCE_OR_ABORT,
+                "confirmed_cause",
+                "rank_failure_or_nccl_teardown_hang",
+            )
+        return (
+            GuardState.POISONED_ZOMBIE_GROUP,
+            GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT,
+            "probable_cause",
+            "peer_heartbeat_lost_awaiting_fence_window",
+        )
+
+    if sig.workload_type == "inference" and (
+        (sig.queue_depth > 0 and sig.request_rate_rps <= 0.0) or sig.kv_vram_growth_mb >= 512.0
+    ):
+        return (
+            GuardState.INFERENCE_BOTTLENECK,
+            GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT,
+            "confirmed_cause" if sig.kv_vram_growth_mb >= 512.0 else "probable_cause",
+            "inference_throughput_degraded_or_kv_state_leak",
+        )
+
+    power_ratio = (sig.power_draw_w / sig.active_power_baseline_w) if sig.active_power_baseline_w > 0 else 1.0
+    if sig.gpu_util_pct >= 90.0 and power_ratio <= 0.48 and sig.compute_delta <= 0 and sig.io_delta_bytes <= 0:
+        if sig.stall_seconds >= stall_fence_s:
+            return (
+                GuardState.SPIN_WAIT_SUSPECTED,
+                GuardDecision.REQUEST_FENCE_OR_ABORT,
+                "probable_cause",
+                "high_util_low_power_zero_progress_exceeded_fence_s",
+            )
+        if sig.stall_seconds >= stall_snapshot_s:
+            return (
+                GuardState.SPIN_WAIT_SUSPECTED,
+                GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT,
+                "probable_cause",
+                "high_util_low_power_zero_progress_snapshot",
+            )
+        return (
+            GuardState.SPIN_WAIT_SUSPECTED,
+            GuardDecision.KEEP_RUNNING,
+            "probable_cause",
+            "high_util_low_power_observing",
+        )
+
+    if sig.compute_delta <= 0 and sig.io_delta_bytes > 0:
+        return (
+            GuardState.IO_BOUND_SLOW,
+            GuardDecision.KEEP_RUNNING,
+            "confirmed_cause",
+            "io_progress_active_do_not_false_kill",
+        )
+
+    if sig.process_alive or sig.checkpoint_in_progress or sig.compute_delta > 0:
+        return (
+            GuardState.HEALTHY_COMPUTE,
+            GuardDecision.KEEP_RUNNING,
+            "confirmed_cause",
+            "active_compute_or_checkpoint",
+        )
+
+    if sig.workload_reports_complete and sig.checkpoint_verified and auto_stop and sig.idle_seconds >= idle_grace_s:
+        return (
+            GuardState.IDLE_COMPLETE,
+            GuardDecision.REQUEST_STOP,
+            "confirmed_cause",
+            "workload_complete_checkpoint_verified_idle_grace_elapsed",
+        )
+
+    return (
+        GuardState.NEEDS_HUMAN,
+        GuardDecision.NEEDS_HUMAN,
+        "insufficient_evidence",
+        "idle_without_complete_and_verified_checkpoint",
+    )
 
 
 def classify_and_decide(
@@ -55,51 +210,20 @@ def classify_and_decide(
     stall_fence_s: int = 180,
     auto_stop: bool = False,
 ) -> tuple[GuardState, GuardDecision]:
-    if sig.health_ok and not sig.peer_heartbeat_ok and sig.compute_delta <= 0 and sig.io_delta_bytes <= 0:
-        if sig.stall_seconds >= stall_fence_s:
-            return GuardState.POISONED_ZOMBIE_GROUP, GuardDecision.REQUEST_FENCE_OR_ABORT
-        return GuardState.POISONED_ZOMBIE_GROUP, GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT
-
-    power_ratio = (sig.power_draw_w / sig.active_power_baseline_w) if sig.active_power_baseline_w > 0 else 1.0
-    if sig.gpu_util_pct >= 90.0 and power_ratio <= 0.48 and sig.compute_delta <= 0 and sig.io_delta_bytes <= 0:
-        if sig.stall_seconds >= stall_fence_s:
-            return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.REQUEST_FENCE_OR_ABORT
-        if sig.stall_seconds >= stall_snapshot_s:
-            return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT
-        return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.KEEP_RUNNING
-
-    if sig.compute_delta <= 0 and sig.io_delta_bytes > 0:
-        return GuardState.IO_BOUND_SLOW, GuardDecision.KEEP_RUNNING
-
-    if sig.process_alive or sig.checkpoint_in_progress or sig.compute_delta > 0:
-        return GuardState.HEALTHY_COMPUTE, GuardDecision.KEEP_RUNNING
-
-    if sig.workload_reports_complete and sig.checkpoint_verified and auto_stop and sig.idle_seconds >= idle_grace_s:
-        return GuardState.IDLE_COMPLETE, GuardDecision.REQUEST_STOP
-
-    return GuardState.NEEDS_HUMAN, GuardDecision.NEEDS_HUMAN
+    st, dec, _, _ = classify_with_evidence(sig, idle_grace_s, stall_snapshot_s, stall_fence_s, auto_stop)
+    return st, dec
 
 
-def _local_gpu() -> dict:
-    try:
-        out = subprocess.check_output(["nvidia-smi"], shell=False, text=True, timeout=5)
-        cuda = re.search(r"CUDA Version:\s*([\d.]+)", out)
-        q = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,memory.total,utilization.gpu,power.draw", "--format=csv,noheader,nounits"],
-            shell=False, text=True, timeout=5,
-        )
-        rows = [l.strip() for l in q.strip().splitlines() if l.strip()]
-        gpus, total_gb, max_util, total_w = [], 0.0, 0.0, 0.0
-        for r in rows:
-            parts = [p.strip() for p in r.split(",")]
-            if len(parts) >= 4:
-                gpus.append(parts[0])
-                total_gb += float(parts[1]) / 1024.0
-                max_util = max(max_util, float(parts[2])) if parts[2].replace(".", "", 1).isdigit() else max_util
-                total_w += float(parts[3]) if parts[3].replace(".", "", 1).isdigit() else 0.0
-        return {"found": True, "gpus": gpus, "total_vram_gb": round(total_gb, 1), "cuda": float(cuda.group(1)) if cuda else 0.0, "max_util": max_util, "avg_power_w": round(total_w / max(1, len(rows)), 1)}
-    except Exception:
-        return {"found": False, "gpus": [], "total_vram_gb": 0.0, "cuda": 0.0, "max_util": -1.0, "avg_power_w": 0.0}
+def _local_gpu(
+    cache: ProbeCache = DEFAULT_PROBE_CACHE,
+    parent_deadline_monotonic: Optional[float] = None,
+) -> dict:
+    snap = cache.probe(
+        run_nvidia_smi_probe,
+        probe_timeout_s=DEFAULT_PROBE_TIMEOUT_S,
+        parent_deadline_monotonic=parent_deadline_monotonic,
+    )
+    return snapshot_to_legacy_dict(snap)
 
 
 def _verify_ckpt(ckpt_dir: str) -> tuple[bool, str]:
@@ -125,11 +249,11 @@ def _verify_ckpt(ckpt_dir: str) -> tuple[bool, str]:
     return True, f"{os.path.basename(files[0][1])} ({files[0][0]}B, sha256:{h.hexdigest()[:12]})"
 
 
-def _check_health_url(url: str) -> bool:
+def _check_health_url(url: str, timeout_s: float = 3.0) -> bool:
     if not url or not url.startswith(("http://", "https://")):
         return True
     try:
-        with urllib.request.urlopen(url, timeout=3) as resp:
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
             return 200 <= resp.status < 300
     except Exception:
         return False
@@ -143,25 +267,90 @@ def _audit_timeout_hierarchy(nccl_s: int, rpc_s: int, kill_grace_s: int) -> Opti
     return None
 
 
+def run_doctor(
+    budget_s: float = DEFAULT_DOCTOR_BUDGET_S,
+    checkpoint_dir: str = "",
+    health_url: str = "",
+    nccl_timeout_s: int = int(os.getenv("TORCH_NCCL_TIMEOUT", "300")),
+    rpc_timeout_s: int = 290,
+    kill_grace_s: int = 600,
+    cache: ProbeCache = DEFAULT_PROBE_CACHE,
+    output_path: str = "",
+) -> dict:
+    """Bounded read-only diagnostic check respecting parent doctor latency budget."""
+    start_mono = time.monotonic()
+    deadline = start_mono + max(0.1, budget_s)
+
+    gpu_info = _local_gpu(cache=cache, parent_deadline_monotonic=deadline)
+    ckpt_ok, ckpt_info = _verify_ckpt(checkpoint_dir)
+
+    rem_for_http = deadline - time.monotonic()
+    health_ok = _check_health_url(health_url, timeout_s=min(3.0, max(0.1, rem_for_http))) if (health_url and rem_for_http > 0.05) else (not health_url)
+    timeout_warn = _audit_timeout_hierarchy(nccl_timeout_s, rpc_timeout_s, kill_grace_s)
+
+    elapsed_s = round(max(0.0, time.monotonic() - start_mono), 3)
+    receipt = {
+        "receipt_type": "HelioFlock Guard Doctor Receipt",
+        "version": "0.5.0",
+        "read_only": True,
+        "budget_s": budget_s,
+        "elapsed_s": elapsed_s,
+        "gpu_probe_status": gpu_info["status"],
+        "staleness_age_display": format_age_duration(gpu_info["staleness_age_s"]),
+        "telemetry_meta": gpu_info["report_metadata"],
+        "gpus": gpu_info["gpus"],
+        "total_vram_gb": gpu_info["total_vram_gb"],
+        "cuda": gpu_info["cuda"],
+        "checkpoint_verified": ckpt_ok,
+        "checkpoint_info": ckpt_info,
+        "health_ok": health_ok,
+        "timeout_warning": timeout_warn,
+    }
+    if output_path:
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(receipt, f, indent=2)
+    return receipt
+
+
 def run_replay_harness(output_path: str = "") -> dict:
-    scenarios = [
-        ("A_spin_wait_100pct_low_power", MultiAxisSignals(100.0, 94.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 200)),
-        ("B_io_bound_slow_prefill", MultiAxisSignals(18.0, 110.0, 270.0, 0.0, 512_000_000.0, True, True, True, False, False, True, 0, 200)),
-        ("C_zombie_200_dead_peer", MultiAxisSignals(0.0, 42.0, 270.0, 0.0, 0.0, True, False, True, False, False, True, 0, 200)),
+    scenarios: list[tuple[str, MultiAxisSignals, str, str, Optional[str]]] = [
+        ("A_spin_wait_100pct_low_power", MultiAxisSignals(100.0, 94.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 200), "spin_wait_suspected", "request_fence_or_abort", None),
+        ("B_io_bound_slow_prefill", MultiAxisSignals(18.0, 110.0, 270.0, 0.0, 512_000_000.0, True, True, True, False, False, True, 0, 200), "io_bound_slow", "keep_running", None),
+        ("C_zombie_200_dead_peer", MultiAxisSignals(0.0, 42.0, 270.0, 0.0, 0.0, True, False, True, False, False, True, 0, 200), "poisoned_zombie_group", "request_fence_or_abort", None),
+        # 5 requested fixture tags + NVIDIA NCCL #2506 public fixture
+        ("harness_buffer_overwrite", MultiAxisSignals(88.0, 195.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 60, buffer_alias_suspected=True), "harness_buffer_overwrite", "request_diagnostic_snapshot", "harness_buffer_overwrite"),
+        ("audit_serialization_fault", MultiAxisSignals(None, None, 270.0, 0.0, 0.0, True, True, True, False, False, False, 0, 0, stale_metrics=True, collector_error="TypeError: cannot pickle cuda tensor"), "insufficient_evidence", "needs_human", "audit_serialization_fault"),
+        ("grouped_chunk_rank_abort_hang", MultiAxisSignals(12.0, 55.0, 270.0, 0.0, 0.0, True, False, True, False, False, True, 0, 210, rank_abort_detected=True), "poisoned_zombie_group", "request_fence_or_abort", "grouped_chunk_rank_abort_hang"),
+        ("step_budget_exhaustion_leak", MultiAxisSignals(24.0, 115.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 90, workload_type="inference", request_rate_rps=0.0, queue_depth=14, kv_vram_growth_mb=2048.0), "inference_bottleneck", "request_diagnostic_snapshot", "step_budget_exhaustion_leak"),
+        ("nccl_priority_inversion_starve", MultiAxisSignals(96.0, 98.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 220), "spin_wait_suspected", "request_fence_or_abort", "nccl_priority_inversion_starve"),
+        ("nccl_2506_teardown_deadlock", MultiAxisSignals(4.0, 48.0, 270.0, 0.0, 0.0, True, False, True, False, False, True, 0, 240, rank_abort_detected=True), "poisoned_zombie_group", "request_fence_or_abort", "nccl_2506_teardown_deadlock"),
     ]
+
     results = []
-    for name, sig in scenarios:
-        st, dec = classify_and_decide(sig, idle_grace_s=900, stall_snapshot_s=45, stall_fence_s=180, auto_stop=True)
-        results.append({"scenario": name, "detected_state": st.value, "decision": dec.value, "signals": asdict(sig)})
+    all_passed = True
+    for name, sig, exp_state, exp_dec, tag in scenarios:
+        st, dec, conf, reason = classify_with_evidence(sig, idle_grace_s=900, stall_snapshot_s=45, stall_fence_s=180, auto_stop=True)
+        passed = (st.value == exp_state and dec.value == exp_dec)
+        if tag and tag in FIXTURE_REGISTRY:
+            spec = FIXTURE_REGISTRY[tag]
+            passed = passed and (conf == spec.expected_confidence_tier)
+        all_passed = all_passed and passed
+        results.append({
+            "scenario": name,
+            "fixture_tag": tag,
+            "detected_state": st.value,
+            "decision": dec.value,
+            "confidence_tier": conf,
+            "evidence_reason": reason,
+            "passed": passed,
+            "signals": asdict(sig),
+        })
 
     receipt = {
-        "receipt_type": "HelioFlock Guard Synthetic Stall & False-Kill Replay",
-        "version": "0.4.5",
-        "passed_all_assertions": (
-            results[0]["detected_state"] == "spin_wait_suspected" and results[0]["decision"] == "request_fence_or_abort"
-            and results[1]["detected_state"] == "io_bound_slow" and results[1]["decision"] == "keep_running"
-            and results[2]["detected_state"] == "poisoned_zombie_group" and results[2]["decision"] == "request_fence_or_abort"
-        ),
+        "receipt_type": "HelioFlock Guard Synthetic Stall & Fixture Replay",
+        "version": "0.5.0",
+        "passed_all_assertions": all_passed,
+        "fixtures_registered": list_fixtures_summary(),
         "cases": results,
     }
     if output_path:
@@ -188,10 +377,20 @@ def main() -> int:
     pf.add_argument("--kill-grace-s", type=int, default=600)
     pf.add_argument("--output", default="", help="Optional path to save preflight.json")
 
-    wt = sub.add_parser("watch", help="3-axis stall + safe checkpoint-verified watchdog")
+    doc = sub.add_parser("doctor", help="Bounded read-only GPU, staleness, checkpoint & timeout health check")
+    doc.add_argument("--budget-s", type=float, default=DEFAULT_DOCTOR_BUDGET_S)
+    doc.add_argument("--checkpoint-dir", default="")
+    doc.add_argument("--health-url", default="")
+    doc.add_argument("--nccl-timeout-s", type=int, default=int(os.getenv("TORCH_NCCL_TIMEOUT", "300")))
+    doc.add_argument("--rpc-timeout-s", type=int, default=290)
+    doc.add_argument("--kill-grace-s", type=int, default=600)
+    doc.add_argument("--output", default="", help="Optional path to save doctor_receipt.json")
+
+    wt = sub.add_parser("watch", help="Workload-aware stall + safe checkpoint-verified watchdog (read-only by default)")
     wt.add_argument("--idle-mins", type=int, default=15)
     wt.add_argument("--threshold", type=float, default=5.0)
     wt.add_argument("--active-power-w", type=float, default=260.0)
+    wt.add_argument("--workload-type", default="training", choices=["training", "inference"])
     wt.add_argument("--process-pattern", default="train.py")
     wt.add_argument("--done-flag", default="training.done")
     wt.add_argument("--lock-file", default="checkpoint.lock")
@@ -202,13 +401,26 @@ def main() -> int:
     wt.add_argument("--allow-stop", action="store_true")
     wt.add_argument("--dry-run", action="store_true")
 
-    rp = sub.add_parser("replay", help="Run deterministic synthetic stall/I-O/zombie replay harness")
+    rp = sub.add_parser("replay", help="Run deterministic synthetic stall, NCCL #2506 & fixture replay harness")
     rp.add_argument("--output", default="", help="Optional path to save replay receipt JSON")
 
     args = p.parse_args()
     if args.cmd == "replay":
         res = run_replay_harness(args.output)
         return 0 if res["passed_all_assertions"] else 1
+
+    if args.cmd == "doctor":
+        rec = run_doctor(
+            budget_s=args.budget_s,
+            checkpoint_dir=args.checkpoint_dir,
+            health_url=args.health_url,
+            nccl_timeout_s=args.nccl_timeout_s,
+            rpc_timeout_s=args.rpc_timeout_s,
+            kill_grace_s=args.kill_grace_s,
+            output_path=args.output,
+        )
+        print(json.dumps(rec, indent=2))
+        return 0 if rec["gpu_probe_status"] != "unavailable" else 1
 
     if args.cmd == "preflight":
         local = _local_gpu()
@@ -227,11 +439,18 @@ def main() -> int:
             elif any("5090" in g or "B200" in g or "PRO 6000" in g for g in local["gpus"]) and 0 < local["cuda"] < 12.8:
                 verdict = "BLOCK (BLACKWELL NEEDS CUDA >= 12.8)"
         top = d["top_picks"][0]
-        summary = {"verdict": verdict, "vram_needed_gb": d["vram_needed_gb"], "top_pick": top, "timeout_warning": timeout_warn, "local_gpu": local}
+        summary = {
+            "verdict": verdict,
+            "vram_needed_gb": d["vram_needed_gb"],
+            "top_pick": top,
+            "timeout_warning": timeout_warn,
+            "local_gpu": local,
+            "telemetry_meta": local["report_metadata"],
+        }
         if args.output:
             with open(args.output, "w", encoding="utf-8") as f:
                 json.dump(summary, f, indent=2)
-        print(f"[helioflock-guard] {verdict} | VRAM: {d['vram_needed_gb']}GB | Top: {top['label']} (${top['true_total_cost_usd']:.2f} total, p10 {top['p10_runtime_hrs']}h–p90 {top['p90_runtime_hrs']}h)")
+        print(f"[helioflock-guard] {verdict} | VRAM: {d['vram_needed_gb']}GB | Top: {top['label']} (${top['true_total_cost_usd']:.2f} total, p10 {top['p10_runtime_hrs']}h-p90 {top['p90_runtime_hrs']}h)")
         if timeout_warn:
             print(f"  [Timeout Audit] {timeout_warn}")
         return 2 if verdict.startswith("BLOCK") else 0
@@ -241,42 +460,65 @@ def main() -> int:
     while True:
         loc = _local_gpu()
         util, pwr = loc["max_util"], loc["avg_power_w"]
+        stale_metrics = loc["status"] != "fresh"
         alive = bool(shutil.which("pgrep") and subprocess.run(["pgrep", "-f", args.process_pattern], shell=False, capture_output=True).returncode == 0)
         done = os.path.exists(args.done_flag) if args.done_flag else True
         ckpt_ok, ckpt_info = _verify_ckpt(args.checkpoint_dir)
         health_ok = _check_health_url(args.health_url)
 
-        idle_s = (idle_s + 30) if (0.0 <= util < args.threshold and not alive) else 0
-        if util >= 90.0 and args.active_power_w > 0 and pwr <= 0.48 * args.active_power_w:
+        idle_s = (idle_s + 30) if (util is not None and 0.0 <= util < args.threshold and not alive) else 0
+        if util is not None and pwr is not None and util >= 90.0 and args.active_power_w > 0 and pwr <= 0.48 * args.active_power_w:
             stall_s += 30
         else:
             stall_s = 0
 
-        st, dec = classify_and_decide(
-            MultiAxisSignals(util, pwr, args.active_power_w, 1.0 if alive else 0.0, 0.0, health_ok, True, alive, os.path.exists(args.lock_file), done, ckpt_ok, idle_s, stall_s),
-            idle_grace_s=args.idle_mins * 60, auto_stop=args.allow_stop,
+        st, dec, conf, reason = classify_with_evidence(
+            MultiAxisSignals(
+                util,
+                pwr,
+                args.active_power_w,
+                1.0 if alive else 0.0,
+                0.0,
+                health_ok,
+                True,
+                alive,
+                os.path.exists(args.lock_file),
+                done,
+                ckpt_ok,
+                idle_s,
+                stall_s,
+                workload_type=args.workload_type,
+                stale_metrics=stale_metrics,
+            ),
+            idle_grace_s=args.idle_mins * 60,
+            auto_stop=args.allow_stop,
         )
-        if st in (GuardState.SPIN_WAIT_SUSPECTED, GuardState.POISONED_ZOMBIE_GROUP):
-            stall_events.append({"ts": time.strftime("%H:%M:%S"), "state": st.value, "util": util, "power_w": pwr})
+        if st in (GuardState.SPIN_WAIT_SUSPECTED, GuardState.POISONED_ZOMBIE_GROUP, GuardState.HARDWARE_FAILURE):
+            stall_events.append({"ts": time.strftime("%H:%M:%S"), "state": st.value, "confidence_tier": conf, "reason": reason, "util": util, "power_w": pwr, "staleness_age_s": loc["staleness_age_s"]})
 
         if dec in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
             elapsed_mins = round((time.time() - start_ts) / 60.0, 1)
             receipt = {
                 "receipt_type": "HelioFlock IdleGuard Run Receipt",
+                "version": "0.5.0",
+                "read_only": not args.allow_stop or args.dry_run,
                 "exit_state": st.value,
                 "decision": dec.value,
+                "confidence_tier": conf,
+                "evidence_reason": reason,
                 "checkpoint_verified": ckpt_ok,
                 "checkpoint_info": ckpt_info,
                 "elapsed_minutes": elapsed_mins,
+                "telemetry_meta": loc["report_metadata"],
                 "stall_events": stall_events[-10:],
                 "estimated_overnight_saved_usd": round(args.hourly_rate * 8.0, 2),
             }
             if args.output:
                 with open(args.output, "w", encoding="utf-8") as f:
                     json.dump(receipt, f, indent=2)
-            print(f"[helioflock-guard] {st.value} -> {dec.value} ({ckpt_info})")
+            print(f"[helioflock-guard] {st.value} ({conf}) -> {dec.value} ({ckpt_info})")
             pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
-            if not args.dry_run and pod_id and shutil.which("runpodctl"):
+            if args.allow_stop and not args.dry_run and pod_id and shutil.which("runpodctl"):
                 subprocess.run(["runpodctl", "stop", "pod", pod_id], shell=False, check=False)
             return 0
         time.sleep(30)
