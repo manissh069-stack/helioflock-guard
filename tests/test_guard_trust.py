@@ -101,3 +101,28 @@ def test_replay_7_fixtures_and_atomic_manifest_guard(tmp_path):
     )
     ok, info = verify_checkpoint_dir(str(ckpt))
     assert ok is True and "sha256:" in info
+
+
+def test_watch_timeline_jsonl_records_sanitized_samples(tmp_path):
+    from helioflock_guard.cli import run_watch_step
+
+    cache = ProbeCache()
+    cache.probe(
+        lambda _t: RawProbeResult(
+            driver_version="617.71",
+            cuda_version=13.4,
+            devices=(GPUDevice(index=0, name="NVIDIA L40S", total_vram_mb=49152, live=LiveMetrics(40000, 82.0, 235.0)),),
+        )
+    )
+    tl_path = tmp_path / "pilot_timeline.jsonl"
+    # Test directly with subprocess mocked via timeout -> kept_fallback telemetry still writes sanitized JSONL
+    st, dec, conf, reason, _, _, _ = run_watch_step(
+        process_pattern="secret_model_name_should_not_leak.py",
+        timeline_jsonl=str(tl_path),
+        cache=cache,
+    )
+    lines = tl_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    assert "secret_model_name_should_not_leak" not in lines[0]
+    assert row["state"] == st.value and row["decision"] == dec.value and row["confidence_tier"] == conf

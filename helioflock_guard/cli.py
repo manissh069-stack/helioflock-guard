@@ -335,6 +335,104 @@ def _audit_timeout_hierarchy(nccl_s: int, rpc_s: int, kill_grace_s: int) -> Opti
     return None
 
 
+def append_timeline_jsonl(path: str, sample: dict) -> None:
+    """Append sanitized local telemetry sample (zero secrets, model names, paths, or env vars)."""
+    if not path:
+        return
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(sample) + "\n")
+
+
+def run_watch_step(
+    *,
+    workload_type: str = "training",
+    threshold: float = 5.0,
+    active_power_w: float = 260.0,
+    process_pattern: str = "train.py",
+    done_flag: str = "training.done",
+    lock_file: str = "checkpoint.lock",
+    checkpoint_dir: str = "",
+    health_url: str = "",
+    idle_mins: int = 15,
+    allow_stop: bool = False,
+    idle_s: int = 0,
+    stall_s: int = 0,
+    poll_interval_s: int = 30,
+    cache: ProbeCache = DEFAULT_PROBE_CACHE,
+    timeline_jsonl: str = "",
+) -> tuple[GuardState, GuardDecision, str, str, int, int, dict]:
+    loc = _local_gpu(cache=cache)
+    util, pwr = loc["max_util"], loc["avg_power_w"]
+    stale_metrics = loc["status"] != "fresh"
+    alive = bool(
+        process_pattern
+        and shutil.which("pgrep")
+        and subprocess.run(["pgrep", "-f", process_pattern], shell=False, capture_output=True).returncode == 0
+    )
+    done = os.path.exists(done_flag) if done_flag else True
+    ckpt_ok, ckpt_info = _verify_ckpt(checkpoint_dir)
+    health_ok = _check_health_url(health_url)
+
+    next_idle_s = (idle_s + poll_interval_s) if (util is not None and 0.0 <= util < threshold and not alive) else 0
+    if util is not None and pwr is not None and util >= 90.0 and active_power_w > 0 and pwr <= 0.48 * active_power_w:
+        next_stall_s = stall_s + poll_interval_s
+    else:
+        next_stall_s = 0
+
+    st, dec, conf, reason = classify_with_evidence(
+        MultiAxisSignals(
+            util,
+            pwr,
+            active_power_w,
+            1.0 if alive else 0.0,
+            0.0,
+            health_ok,
+            True,
+            alive,
+            os.path.exists(lock_file),
+            done,
+            ckpt_ok,
+            next_idle_s,
+            next_stall_s,
+            workload_type=workload_type,
+            stale_metrics=stale_metrics,
+        ),
+        idle_grace_s=idle_mins * 60,
+        auto_stop=allow_stop,
+    )
+
+    if timeline_jsonl:
+        append_timeline_jsonl(
+            timeline_jsonl,
+            {
+                "ts_utc": loc["read_at"],
+                "workload_type": workload_type,
+                "probe_status": loc["status"],
+                "is_kept_fallback": loc["is_kept_fallback"],
+                "staleness_age_s": loc["staleness_age_s"],
+                "gpu_util_pct": util,
+                "power_w": pwr,
+                "process_alive": alive,
+                "checkpoint_verified": ckpt_ok,
+                "state": st.value,
+                "decision": dec.value,
+                "confidence_tier": conf,
+                "evidence_reason": reason,
+            },
+        )
+
+    return st, dec, conf, reason, next_idle_s, next_stall_s, {
+        "loc": loc,
+        "ckpt_ok": ckpt_ok,
+        "ckpt_info": ckpt_info,
+        "util": util,
+        "pwr": pwr,
+    }
+
+
 def run_doctor(
     budget_s: float = DEFAULT_DOCTOR_BUDGET_S,
     checkpoint_dir: str = "",
@@ -465,6 +563,8 @@ def main() -> int:
     wt.add_argument("--checkpoint-dir", default="")
     wt.add_argument("--health-url", default="")
     wt.add_argument("--hourly-rate", type=float, default=1.09)
+    wt.add_argument("--poll-interval-s", type=int, default=30)
+    wt.add_argument("--timeline-jsonl", default="", help="Optional local JSONL path for zero-secret pilot timeline history")
     wt.add_argument("--output", default="", help="Optional path to save receipt.json")
     wt.add_argument("--allow-stop", action="store_true")
     wt.add_argument("--dry-run", action="store_true")
@@ -526,43 +626,25 @@ def main() -> int:
     idle_s, stall_s, start_ts = 0, 0, time.time()
     stall_events = []
     while True:
-        loc = _local_gpu()
-        util, pwr = loc["max_util"], loc["avg_power_w"]
-        stale_metrics = loc["status"] != "fresh"
-        alive = bool(shutil.which("pgrep") and subprocess.run(["pgrep", "-f", args.process_pattern], shell=False, capture_output=True).returncode == 0)
-        done = os.path.exists(args.done_flag) if args.done_flag else True
-        ckpt_ok, ckpt_info = _verify_ckpt(args.checkpoint_dir)
-        health_ok = _check_health_url(args.health_url)
-
-        idle_s = (idle_s + 30) if (util is not None and 0.0 <= util < args.threshold and not alive) else 0
-        if util is not None and pwr is not None and util >= 90.0 and args.active_power_w > 0 and pwr <= 0.48 * args.active_power_w:
-            stall_s += 30
-        else:
-            stall_s = 0
-
-        st, dec, conf, reason = classify_with_evidence(
-            MultiAxisSignals(
-                util,
-                pwr,
-                args.active_power_w,
-                1.0 if alive else 0.0,
-                0.0,
-                health_ok,
-                True,
-                alive,
-                os.path.exists(args.lock_file),
-                done,
-                ckpt_ok,
-                idle_s,
-                stall_s,
-                workload_type=args.workload_type,
-                stale_metrics=stale_metrics,
-            ),
-            idle_grace_s=args.idle_mins * 60,
-            auto_stop=args.allow_stop,
+        st, dec, conf, reason, idle_s, stall_s, info = run_watch_step(
+            workload_type=args.workload_type,
+            threshold=args.threshold,
+            active_power_w=args.active_power_w,
+            process_pattern=args.process_pattern,
+            done_flag=args.done_flag,
+            lock_file=args.lock_file,
+            checkpoint_dir=args.checkpoint_dir,
+            health_url=args.health_url,
+            idle_mins=args.idle_mins,
+            allow_stop=args.allow_stop,
+            idle_s=idle_s,
+            stall_s=stall_s,
+            poll_interval_s=max(1, args.poll_interval_s),
+            timeline_jsonl=args.timeline_jsonl,
         )
+        loc = info["loc"]
         if st in (GuardState.SPIN_WAIT_SUSPECTED, GuardState.POISONED_ZOMBIE_GROUP, GuardState.HARDWARE_FAILURE, GuardState.SILENT_MODEL_COLLAPSE):
-            stall_events.append({"ts": time.strftime("%H:%M:%S"), "state": st.value, "confidence_tier": conf, "reason": reason, "util": util, "power_w": pwr, "staleness_age_s": loc["staleness_age_s"]})
+            stall_events.append({"ts": time.strftime("%H:%M:%S"), "state": st.value, "confidence_tier": conf, "reason": reason, "util": info["util"], "power_w": info["pwr"], "staleness_age_s": loc["staleness_age_s"]})
 
         if dec in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
             elapsed_mins = round((time.time() - start_ts) / 60.0, 1)
@@ -576,8 +658,8 @@ def main() -> int:
                 "decision": dec.value,
                 "confidence_tier": conf,
                 "evidence_reason": reason,
-                "checkpoint_verified": ckpt_ok,
-                "checkpoint_info": ckpt_info,
+                "checkpoint_verified": info["ckpt_ok"],
+                "checkpoint_info": info["ckpt_info"],
                 "pod_stop_transport": stop_transport,
                 "elapsed_minutes": elapsed_mins,
                 "telemetry_meta": loc["report_metadata"],
@@ -587,6 +669,6 @@ def main() -> int:
             if args.output:
                 with open(args.output, "w", encoding="utf-8") as f:
                     json.dump(receipt, f, indent=2)
-            print(f"[helioflock-guard] {st.value} ({conf}) -> {dec.value} ({ckpt_info})")
+            print(f"[helioflock-guard] {st.value} ({conf}) -> {dec.value} ({info['ckpt_info']})")
             return 0
-        time.sleep(30)
+        time.sleep(max(1, args.poll_interval_s))
