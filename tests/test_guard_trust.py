@@ -3,10 +3,19 @@ import json
 import subprocess
 import time
 
-from guard import GuardDecision, GuardSignals, GuardState, classify_stall_and_decide, verify_checkpoint_dir
+from guard import (
+    GuardDecision,
+    GuardSignals,
+    GuardState,
+    classify_stall_and_decide,
+    stop_runpod_pod_safe,
+    verify_checkpoint_dir,
+)
 from helioflock_guard.cli import (
     GuardDecision as CliGuardDecision,
     GuardState as CliGuardState,
+    _stop_pod_safe,
+    _stop_reason_for_state,
     run_doctor,
     run_replay_harness,
     run_watch_step,
@@ -17,6 +26,7 @@ from helioflock_guard.probe import (
     LiveMetrics,
     ProbeCache,
     RawProbeResult,
+    analyze_compute_apps,
     build_persistent_report_metadata,
     clamp_age_seconds,
     detect_unexpected_compute_apps,
@@ -159,3 +169,45 @@ def test_unexpected_gpu_process_and_budget_cap_guard(tmp_path):
     )
     assert st_cap == CliGuardState.BUDGET_CAP_EXCEEDED and dec_cap == CliGuardDecision.REQUEST_FENCE_OR_ABORT
     assert conf_cap == "confirmed_cause" and "30.00>=25.00" in reason_cap
+
+
+def test_pid_namespace_not_found_and_graphql_error_verification(monkeypatch):
+    # 1. [Not Found] in container without shared PID namespace must NOT trigger UNEXPECTED_GPU_PROCESS
+    masked_apps = (ComputeApp(pid=1234, process_name="[Not Found]", used_vram_mb=8000),)
+    analysis = analyze_compute_apps(masked_apps, expected_pattern="train.py")
+    assert analysis.unexpected_detected is False and analysis.unattributed_detected is True
+
+    cache = ProbeCache()
+    st, dec, conf, reason, _, _, info = run_watch_step(
+        process_pattern="train.py",
+        expected_process_only=True,
+        compute_apps_override=masked_apps,
+        cache=cache,
+    )
+    assert info["compute_app_visibility"] == "pid_namespace_masked"
+    assert st == CliGuardState.INSUFFICIENT_EVIDENCE and dec == CliGuardDecision.NEEDS_HUMAN and conf == "insufficient_evidence"
+    assert reason == "compute_app_pid_namespace_masked"
+
+    # 2. Spend-cap stop_reason is distinct from stall/idle
+    assert _stop_reason_for_state(CliGuardState.BUDGET_CAP_EXCEEDED) == "max_run_cost_usd_reached"
+
+    # 3. GraphQL HTTP 200 with "errors" (e.g. Spot pod cannot podStop) must NOT silently succeed
+    class FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def read(self):
+            return b'{"errors":[{"message":"Spot pods cannot be stopped"}]}'
+
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp_test_key")
+    monkeypatch.setattr("shutil.which", lambda _cmd: None)
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=10: FakeResp())
+
+    transport, verified, err_note = _stop_pod_safe("pod-spot-1", dry_run=False)
+    assert transport == "stop_failed_graphql_error" and verified is False and "Spot pods" in err_note
+    assert stop_runpod_pod_safe("pod-spot-1", dry_run=False) == "stop_failed_graphql_error"

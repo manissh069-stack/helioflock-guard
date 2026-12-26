@@ -21,7 +21,7 @@ from helioflock_guard.probe import (
     DEFAULT_PROBE_CACHE,
     DEFAULT_PROBE_TIMEOUT_S,
     ProbeCache,
-    detect_unexpected_compute_apps,
+    analyze_compute_apps,
     format_age_duration,
     query_compute_apps,
     run_nvidia_smi_probe,
@@ -81,6 +81,7 @@ class MultiAxisSignals:
     dead_experts: int = 0
     state_norm_ratio: Optional[float] = None
     unexpected_gpu_process: bool = False
+    unattributed_gpu_process: bool = False
     estimated_run_cost_usd: float = 0.0
     max_run_cost_usd: float = 0.0
 
@@ -107,6 +108,14 @@ def classify_with_evidence(
             GuardDecision.REQUEST_FENCE_OR_ABORT,
             "confirmed_cause",
             "unexpected_gpu_compute_process_detected",
+        )
+
+    if sig.unattributed_gpu_process and not sig.process_alive and sig.compute_delta <= 0:
+        return (
+            GuardState.INSUFFICIENT_EVIDENCE,
+            GuardDecision.NEEDS_HUMAN,
+            "insufficient_evidence",
+            "compute_app_pid_namespace_masked",
         )
 
     if sig.collector_error:
@@ -328,13 +337,17 @@ def _verify_ckpt(ckpt_dir: str, max_manifest_age_s: Optional[float] = None) -> t
     return True, f"{os.path.basename(files[0][1])} ({files[0][0]}B, sha256:{digest[:12]})"
 
 
-def _stop_pod_safe(pod_id: str, dry_run: bool = False) -> str:
-    """Stop pod via runpodctl or RunPod GraphQL Bearer fallback (no retired REST v1 endpoints)."""
+def _stop_pod_safe(pod_id: str, dry_run: bool = False) -> tuple[str, bool, Optional[str]]:
+    """
+    Stop RunPod pod via runpodctl or GraphQL Bearer fallback (never retired REST v1).
+    Verifies GraphQL JSON `errors` so Spot/interruptible failures never silently look successful.
+    Returns (transport, verified, error_note).
+    """
     if dry_run or not pod_id:
-        return "dry_run" if dry_run else "no_pod_id"
+        return ("dry_run" if dry_run else "no_pod_id"), False, None
     if shutil.which("runpodctl"):
         if subprocess.run(["runpodctl", "stop", "pod", pod_id], shell=False, check=False).returncode == 0:
-            return "runpodctl"
+            return "runpodctl", True, None
     rp_key = os.getenv("RUNPOD_API_KEY", "").strip()
     if rp_key:
         try:
@@ -348,11 +361,27 @@ def _stop_pod_safe(pod_id: str, dry_run: bool = False) -> str:
                 headers={"Authorization": f"Bearer {rp_key}", "Content-Type": "application/json"},
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
-                if 200 <= resp.status < 300:
-                    return "graphql_fallback"
-        except Exception:
-            return "stop_failed"
-    return "no_stop_transport"
+                raw_txt = resp.read().decode("utf-8", errors="replace")
+                payload = json.loads(raw_txt) if raw_txt else {}
+                if 200 <= resp.status < 300 and not payload.get("errors") and (payload.get("data") or {}).get("podStop"):
+                    return "graphql_fallback", True, None
+                err_msg = (payload.get("errors") or [{}])[0].get("message", f"http_{resp.status}_no_podStop")
+                return "stop_failed_graphql_error", False, str(err_msg)[:160]
+        except Exception as exc:  # noqa: BLE001
+            return "stop_failed", False, type(exc).__name__
+    return "no_stop_transport", False, "no_runpodctl_or_RUNPOD_API_KEY"
+
+
+def _stop_reason_for_state(st: GuardState) -> str:
+    if st == GuardState.BUDGET_CAP_EXCEEDED:
+        return "max_run_cost_usd_reached"
+    if st == GuardState.UNEXPECTED_GPU_PROCESS:
+        return "unexpected_gpu_process"
+    if st == GuardState.IDLE_COMPLETE:
+        return "idle_complete_verified"
+    if st == GuardState.HARDWARE_FAILURE:
+        return "hardware_failure"
+    return "stall_fence_triggered"
 
 
 def _check_health_url(url: str, timeout_s: float = 3.0) -> bool:
@@ -419,8 +448,14 @@ def run_watch_step(
     apps = compute_apps_override if compute_apps_override is not None else (
         query_compute_apps(timeout_s=2.0) if expected_process_only else None
     )
-    unexpected_proc, unexpected_names = (
-        detect_unexpected_compute_apps(apps, process_pattern, pids) if expected_process_only else (False, ())
+    analysis = (
+        analyze_compute_apps(apps, process_pattern, pids)
+        if expected_process_only
+        else analyze_compute_apps(None)
+    )
+    visibility = (
+        "unchecked" if not expected_process_only
+        else ("pid_namespace_masked" if analysis.unattributed_detected else ("unavailable" if apps is None else "full"))
     )
     est_cost_usd = round((max(0.0, elapsed_s) / 3600.0) * max(0.0, hourly_rate), 4)
 
@@ -447,7 +482,8 @@ def run_watch_step(
             next_stall_s,
             workload_type=workload_type,
             stale_metrics=stale_metrics,
-            unexpected_gpu_process=unexpected_proc,
+            unexpected_gpu_process=analysis.unexpected_detected,
+            unattributed_gpu_process=analysis.unattributed_detected,
             estimated_run_cost_usd=est_cost_usd,
             max_run_cost_usd=max_run_cost_usd,
         ),
@@ -467,7 +503,8 @@ def run_watch_step(
                 "gpu_util_pct": util,
                 "power_w": pwr,
                 "process_alive": alive,
-                "unexpected_gpu_process": unexpected_proc,
+                "compute_app_visibility": visibility,
+                "unexpected_gpu_process": analysis.unexpected_detected,
                 "estimated_run_cost_usd": est_cost_usd,
                 "checkpoint_verified": ckpt_ok,
                 "state": st.value,
@@ -484,8 +521,9 @@ def run_watch_step(
         "util": util,
         "pwr": pwr,
         "estimated_run_cost_usd": est_cost_usd,
-        "unexpected_gpu_process": unexpected_proc,
-        "unexpected_process_names": unexpected_names,
+        "compute_app_visibility": visibility,
+        "unexpected_gpu_process": analysis.unexpected_detected,
+        "unexpected_process_names": analysis.unexpected_names,
     }
 
 
@@ -508,6 +546,7 @@ def run_doctor(
 
     rem_apps = deadline - time.monotonic()
     apps = query_compute_apps(timeout_s=min(2.0, rem_apps)) if (gpu_info["found"] and rem_apps > 0.1) else None
+    unattr = bool(apps and any(a.is_unattributed for a in apps))
 
     rem_for_http = deadline - time.monotonic()
     health_ok = _check_health_url(health_url, timeout_s=min(3.0, max(0.1, rem_for_http))) if (health_url and rem_for_http > 0.05) else (not health_url)
@@ -526,6 +565,7 @@ def run_doctor(
         "gpus": gpu_info["gpus"],
         "total_vram_gb": gpu_info["total_vram_gb"],
         "cuda": gpu_info["cuda"],
+        "compute_app_visibility": "pid_namespace_masked" if unattr else ("unavailable" if apps is None else "full"),
         "compute_apps_count": len(apps) if apps is not None else None,
         "compute_apps": [asdict(a) for a in apps] if apps is not None else None,
         "checkpoint_verified": ckpt_ok,
@@ -734,20 +774,26 @@ def main() -> int:
         if dec in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
             elapsed_mins = round((time.time() - start_ts) / 60.0, 1)
             pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
-            stop_transport = _stop_pod_safe(pod_id, dry_run=(not args.allow_stop or args.dry_run))
+            stop_transport, stop_verified, stop_err = _stop_pod_safe(pod_id, dry_run=(not args.allow_stop or args.dry_run))
+            stop_reason = _stop_reason_for_state(st)
             receipt = {
                 "receipt_type": "HelioFlock IdleGuard Run Receipt",
                 "version": "0.5.0",
                 "read_only": not args.allow_stop or args.dry_run,
                 "exit_state": st.value,
+                "stop_reason": stop_reason,
                 "decision": dec.value,
                 "confidence_tier": conf,
                 "evidence_reason": reason,
                 "checkpoint_verified": info["ckpt_ok"],
                 "checkpoint_info": info["ckpt_info"],
+                "compute_app_visibility": info["compute_app_visibility"],
                 "pod_stop_transport": stop_transport,
+                "pod_stop_verified": stop_verified,
+                "pod_stop_error": stop_err,
                 "elapsed_minutes": elapsed_mins,
                 "estimated_run_cost_usd": info["estimated_run_cost_usd"],
+                "cost_estimate_note": "Local estimate (elapsed_hours * hourly_rate); verify final provider invoice for spot/interruptible rate changes.",
                 "unexpected_process_names": list(info["unexpected_process_names"]),
                 "telemetry_meta": loc["report_metadata"],
                 "stall_events": stall_events[-10:],
@@ -756,6 +802,6 @@ def main() -> int:
             if args.output:
                 with open(args.output, "w", encoding="utf-8") as f:
                     json.dump(receipt, f, indent=2)
-            print(f"[helioflock-guard] {st.value} ({conf}) -> {dec.value} ({info['ckpt_info']})")
+            print(f"[helioflock-guard] {st.value} ({stop_reason}, {conf}) -> {dec.value} ({info['ckpt_info']})")
             return 0
         time.sleep(max(1, args.poll_interval_s))

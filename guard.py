@@ -394,7 +394,7 @@ def training_process_alive(pattern: str) -> bool:
 
 
 def stop_runpod_pod_safe(pod_id: str, dry_run: bool = False) -> str:
-    """Stops pod via runpodctl or GraphQL Bearer fallback (never hits retired RunPod REST v1)."""
+    """Stops pod via runpodctl or GraphQL Bearer fallback (verifies JSON errors; never hits retired REST v1)."""
     if dry_run or not pod_id:
         return "dry_run" if dry_run else "no_pod_id"
     if shutil.which("runpodctl"):
@@ -414,8 +414,11 @@ def stop_runpod_pod_safe(pod_id: str, dry_run: bool = False) -> str:
                 headers={"Authorization": f"Bearer {rp_key}", "Content-Type": "application/json"},
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
-                if 200 <= resp.status < 300:
+                raw_txt = resp.read().decode("utf-8", errors="replace")
+                payload = json.loads(raw_txt) if raw_txt else {}
+                if 200 <= resp.status < 300 and not payload.get("errors") and (payload.get("data") or {}).get("podStop"):
                     return "graphql_fallback"
+                return "stop_failed_graphql_error"
         except Exception:
             return "stop_failed"
     return "no_stop_transport"

@@ -11,6 +11,15 @@ from typing import Callable, Optional
 
 DEFAULT_PROBE_TIMEOUT_S = 5.0
 DEFAULT_DOCTOR_BUDGET_S = 10.0
+_UNATTRIBUTED_PROCESS_TOKENS = {
+    "",
+    "n/a",
+    "[n/a]",
+    "[not found]",
+    "[insufficient permissions]",
+    "[not supported]",
+    "[unknown]",
+}
 
 
 @dataclass(frozen=True)
@@ -35,6 +44,14 @@ class ComputeApp:
     pid: int
     process_name: str
     used_vram_mb: Optional[int] = None
+    is_unattributed: bool = False
+
+
+@dataclass(frozen=True)
+class ComputeAppAnalysis:
+    unexpected_detected: bool
+    unexpected_names: tuple[str, ...]
+    unattributed_detected: bool
 
 
 @dataclass(frozen=True)
@@ -124,6 +141,17 @@ def _parse_int(val: str) -> Optional[int]:
     return None if parsed is None else int(parsed)
 
 
+def _sanitize_compute_app_name(raw_name: str) -> tuple[str, bool]:
+    cleaned = raw_name.strip()
+    if cleaned.lower() in _UNATTRIBUTED_PROCESS_TOKENS:
+        return "[unattributed]", True
+    normalized = cleaned.replace("\\", "/")
+    basename = os.path.basename(normalized) or normalized
+    if basename.lower() in _UNATTRIBUTED_PROCESS_TOKENS:
+        return "[unattributed]", True
+    return basename, False
+
+
 def query_compute_apps(timeout_s: float = 2.0) -> Optional[tuple[ComputeApp, ...]]:
     """Read-only nvidia-smi compute app query; returns basenames only (None if unavailable)."""
     try:
@@ -152,11 +180,48 @@ def query_compute_apps(timeout_s: float = 2.0) -> Optional[tuple[ComputeApp, ...
             pid = int(parts[0])
         except ValueError:
             continue
-        raw_name = parts[1].replace("\\", "/")
-        basename = os.path.basename(raw_name) or raw_name
+        basename, is_unattr = _sanitize_compute_app_name(parts[1])
         vram_mb = _parse_int(parts[2])
-        apps.append(ComputeApp(pid=pid, process_name=basename, used_vram_mb=vram_mb))
+        apps.append(ComputeApp(pid=pid, process_name=basename, used_vram_mb=vram_mb, is_unattributed=is_unattr))
     return tuple(apps)
+
+
+def analyze_compute_apps(
+    apps: Optional[tuple[ComputeApp, ...]],
+    expected_pattern: str = "",
+    expected_pids: Optional[set[int]] = None,
+) -> ComputeAppAnalysis:
+    """Distinguish confirmed unexpected processes from container PID-namespace [Not Found] masks."""
+    if not apps:
+        return ComputeAppAnalysis(unexpected_detected=False, unexpected_names=(), unattributed_detected=False)
+    pid_set = expected_pids or set()
+    pat = os.path.basename(expected_pattern.replace("\\", "/")).lower().strip()
+    unexpected: list[str] = []
+    unattributed = False
+
+    for app in apps:
+        if app.pid in pid_set:
+            continue
+        basename, is_unattr_token = _sanitize_compute_app_name(app.process_name)
+        if app.is_unattributed or is_unattr_token:
+            unattributed = True
+            continue
+        name_l = basename.lower()
+        # Handle normal match, python interpreter match, and Linux 15-char comm truncation
+        if pat and (
+            pat in name_l
+            or ("python" in pat and "python" in name_l)
+            or (len(name_l) >= 8 and pat.startswith(name_l))
+        ):
+            continue
+        unexpected.append(basename)
+
+    deduped = tuple(dict.fromkeys(unexpected))
+    return ComputeAppAnalysis(
+        unexpected_detected=len(deduped) > 0,
+        unexpected_names=deduped,
+        unattributed_detected=unattributed,
+    )
 
 
 def detect_unexpected_compute_apps(
@@ -164,21 +229,8 @@ def detect_unexpected_compute_apps(
     expected_pattern: str = "",
     expected_pids: Optional[set[int]] = None,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Returns (unexpected_detected, unexpected_basenames) without exposing paths or cmdlines."""
-    if not apps:
-        return False, ()
-    pid_set = expected_pids or set()
-    pat = os.path.basename(expected_pattern.replace("\\", "/")).lower().strip()
-    unexpected: list[str] = []
-    for app in apps:
-        if app.pid in pid_set:
-            continue
-        name_l = app.process_name.lower()
-        if pat and (pat in name_l or ("python" in pat and "python" in name_l)):
-            continue
-        unexpected.append(app.process_name)
-    deduped = tuple(dict.fromkeys(unexpected))
-    return len(deduped) > 0, deduped
+    analysis = analyze_compute_apps(apps, expected_pattern, expected_pids)
+    return analysis.unexpected_detected, analysis.unexpected_names
 
 
 def run_nvidia_smi_probe(timeout_s: float) -> RawProbeResult:
