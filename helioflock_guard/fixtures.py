@@ -24,6 +24,7 @@ FIXTURE_CATEGORY_CONTRACTS: dict[str, str] = {
     "inference_bottleneck": "Establish request throughput stopped or degraded.",
     "hardware_failure": "Establish GPU or interconnect reports abnormal health.",
     "telemetry_integrity": "Establish telemetry/audit integrity failed; emit insufficient_evidence instead of guessing.",
+    "unauthorized_compute": "Establish an unexpected compute process or runaway spend cap exceeded policy.",
 }
 
 
@@ -91,6 +92,15 @@ FIXTURE_REGISTRY: dict[str, FixtureSpec] = {
         expected_state="silent_model_collapse",
         expected_decision="request_diagnostic_snapshot",
         summary="Hybrid [Mamba-2 + MoE] FP8 dead experts, load ratio > 1.25, or unbounded state norm across 8k->32k->64k.",
+    ),
+    "rogue_gpu_process_jacking": FixtureSpec(
+        tag="rogue_gpu_process_jacking",
+        category="unauthorized_compute",
+        detector_must_establish="Unexpected compute process running outside expected workload pattern; catch GPU-jacking/shadow compute without leaking paths.",
+        expected_confidence_tier="confirmed_cause",
+        expected_state="unexpected_gpu_process",
+        expected_decision="request_fence_or_abort",
+        summary="Unauthorized or rogue compute process detected on GPU outside expected workload pattern.",
     ),
 }
 

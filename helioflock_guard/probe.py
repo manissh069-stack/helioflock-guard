@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import os
 import re
 import subprocess
 import threading
@@ -25,6 +26,15 @@ class GPUDevice:
     name: str
     total_vram_mb: int
     live: LiveMetrics = field(default_factory=LiveMetrics)
+
+
+@dataclass(frozen=True)
+class ComputeApp:
+    """Sanitized GPU compute process entry (basename only — never full path or argv)."""
+
+    pid: int
+    process_name: str
+    used_vram_mb: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +122,63 @@ def _parse_float(val: str) -> Optional[float]:
 def _parse_int(val: str) -> Optional[int]:
     parsed = _parse_float(val)
     return None if parsed is None else int(parsed)
+
+
+def query_compute_apps(timeout_s: float = 2.0) -> Optional[tuple[ComputeApp, ...]]:
+    """Read-only nvidia-smi compute app query; returns basenames only (None if unavailable)."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            shell=False,
+            text=True,
+            timeout=max(0.1, min(timeout_s, 2.0)),
+        )
+    except Exception:
+        return None
+
+    apps: list[ComputeApp] = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        raw_name = parts[1].replace("\\", "/")
+        basename = os.path.basename(raw_name) or raw_name
+        vram_mb = _parse_int(parts[2])
+        apps.append(ComputeApp(pid=pid, process_name=basename, used_vram_mb=vram_mb))
+    return tuple(apps)
+
+
+def detect_unexpected_compute_apps(
+    apps: Optional[tuple[ComputeApp, ...]],
+    expected_pattern: str = "",
+    expected_pids: Optional[set[int]] = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Returns (unexpected_detected, unexpected_basenames) without exposing paths or cmdlines."""
+    if not apps:
+        return False, ()
+    pid_set = expected_pids or set()
+    pat = os.path.basename(expected_pattern.replace("\\", "/")).lower().strip()
+    unexpected: list[str] = []
+    for app in apps:
+        if app.pid in pid_set:
+            continue
+        name_l = app.process_name.lower()
+        if pat and (pat in name_l or ("python" in pat and "python" in name_l)):
+            continue
+        unexpected.append(app.process_name)
+    deduped = tuple(dict.fromkeys(unexpected))
+    return len(deduped) > 0, deduped
 
 
 def run_nvidia_smi_probe(timeout_s: float) -> RawProbeResult:
@@ -241,7 +308,7 @@ class ProbeCache:
                         index=d.index,
                         name=d.name,
                         total_vram_mb=d.total_vram_mb,
-                        live=LiveMetrics(),  # live fields cleared in static cache
+                        live=LiveMetrics(),
                     )
                     for d in raw.devices
                 )
@@ -279,7 +346,6 @@ class ProbeCache:
                     evidence_reason="probe_timeout_kept_static_identity",
                 )
 
-            # Real fault (missing binary, non-zero exit, parse failure, empty device list): invalidate cache.
             if is_latest:
                 self._has_cache = False
                 self._cached_driver = None

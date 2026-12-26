@@ -4,14 +4,22 @@ import subprocess
 import time
 
 from guard import GuardDecision, GuardSignals, GuardState, classify_stall_and_decide, verify_checkpoint_dir
-from helioflock_guard.cli import run_doctor, run_replay_harness
+from helioflock_guard.cli import (
+    GuardDecision as CliGuardDecision,
+    GuardState as CliGuardState,
+    run_doctor,
+    run_replay_harness,
+    run_watch_step,
+)
 from helioflock_guard.probe import (
+    ComputeApp,
     GPUDevice,
     LiveMetrics,
     ProbeCache,
     RawProbeResult,
     build_persistent_report_metadata,
     clamp_age_seconds,
+    detect_unexpected_compute_apps,
 )
 
 
@@ -65,7 +73,7 @@ def test_probe_cache_timeout_vs_error_and_metadata_guard():
     assert doc["read_only"] is True and doc["budget_s"] == 10.0
 
 
-def test_replay_7_fixtures_and_atomic_manifest_guard(tmp_path):
+def test_replay_8_fixtures_and_atomic_manifest_guard(tmp_path):
     replay = run_replay_harness()
     assert replay["passed_all_assertions"] is True
     tags = {c["fixture_tag"] for c in replay["cases"] if c["fixture_tag"]}
@@ -77,6 +85,7 @@ def test_replay_7_fixtures_and_atomic_manifest_guard(tmp_path):
         "nccl_priority_inversion_starve",
         "nccl_2506_teardown_deadlock",
         "mamba2_moe_expert_or_state_collapse",
+        "rogue_gpu_process_jacking",
     }
 
     st, dec = classify_stall_and_decide(
@@ -104,8 +113,6 @@ def test_replay_7_fixtures_and_atomic_manifest_guard(tmp_path):
 
 
 def test_watch_timeline_jsonl_records_sanitized_samples(tmp_path):
-    from helioflock_guard.cli import run_watch_step
-
     cache = ProbeCache()
     cache.probe(
         lambda _t: RawProbeResult(
@@ -115,8 +122,7 @@ def test_watch_timeline_jsonl_records_sanitized_samples(tmp_path):
         )
     )
     tl_path = tmp_path / "pilot_timeline.jsonl"
-    # Test directly with subprocess mocked via timeout -> kept_fallback telemetry still writes sanitized JSONL
-    st, dec, conf, reason, _, _, _ = run_watch_step(
+    st, dec, conf, _, _, _, _ = run_watch_step(
         process_pattern="secret_model_name_should_not_leak.py",
         timeline_jsonl=str(tl_path),
         cache=cache,
@@ -126,3 +132,30 @@ def test_watch_timeline_jsonl_records_sanitized_samples(tmp_path):
     row = json.loads(lines[0])
     assert "secret_model_name_should_not_leak" not in lines[0]
     assert row["state"] == st.value and row["decision"] == dec.value and row["confidence_tier"] == conf
+
+
+def test_unexpected_gpu_process_and_budget_cap_guard(tmp_path):
+    apps = (ComputeApp(pid=9999, process_name="xmrig", used_vram_mb=12000),)
+    bad, names = detect_unexpected_compute_apps(apps, expected_pattern="train.py")
+    assert bad is True and names == ("xmrig",)
+
+    cache = ProbeCache()
+    tl = tmp_path / "sec_timeline.jsonl"
+    st, dec, conf, _, _, _, _ = run_watch_step(
+        process_pattern="train.py",
+        expected_process_only=True,
+        compute_apps_override=apps,
+        timeline_jsonl=str(tl),
+        cache=cache,
+    )
+    assert st == CliGuardState.UNEXPECTED_GPU_PROCESS and dec == CliGuardDecision.REQUEST_FENCE_OR_ABORT and conf == "confirmed_cause"
+    assert "xmrig" not in tl.read_text(encoding="utf-8")
+
+    st_cap, dec_cap, conf_cap, reason_cap, _, _, _ = run_watch_step(
+        elapsed_s=36000.0,
+        hourly_rate=3.0,
+        max_run_cost_usd=25.0,
+        cache=cache,
+    )
+    assert st_cap == CliGuardState.BUDGET_CAP_EXCEEDED and dec_cap == CliGuardDecision.REQUEST_FENCE_OR_ABORT
+    assert conf_cap == "confirmed_cause" and "30.00>=25.00" in reason_cap

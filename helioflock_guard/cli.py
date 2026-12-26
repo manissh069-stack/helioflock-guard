@@ -21,7 +21,9 @@ from helioflock_guard.probe import (
     DEFAULT_PROBE_CACHE,
     DEFAULT_PROBE_TIMEOUT_S,
     ProbeCache,
+    detect_unexpected_compute_apps,
     format_age_duration,
+    query_compute_apps,
     run_nvidia_smi_probe,
     snapshot_to_legacy_dict,
 )
@@ -36,6 +38,8 @@ class GuardState(str, Enum):
     SILENT_MODEL_COLLAPSE = "silent_model_collapse"
     INFERENCE_BOTTLENECK = "inference_bottleneck"
     HARDWARE_FAILURE = "hardware_failure"
+    UNEXPECTED_GPU_PROCESS = "unexpected_gpu_process"
+    BUDGET_CAP_EXCEEDED = "budget_cap_exceeded"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     IDLE_COMPLETE = "idle_complete"
     NEEDS_HUMAN = "needs_human"
@@ -76,6 +80,9 @@ class MultiAxisSignals:
     moe_load_max_mean_ratio: Optional[float] = None
     dead_experts: int = 0
     state_norm_ratio: Optional[float] = None
+    unexpected_gpu_process: bool = False
+    estimated_run_cost_usd: float = 0.0
+    max_run_cost_usd: float = 0.0
 
 
 def classify_with_evidence(
@@ -86,6 +93,22 @@ def classify_with_evidence(
     auto_stop: bool = False,
 ) -> tuple[GuardState, GuardDecision, str, str]:
     """Returns (state, decision, confidence_tier, evidence_reason)."""
+    if sig.max_run_cost_usd > 0.0 and sig.estimated_run_cost_usd >= sig.max_run_cost_usd:
+        return (
+            GuardState.BUDGET_CAP_EXCEEDED,
+            GuardDecision.REQUEST_FENCE_OR_ABORT,
+            "confirmed_cause",
+            f"run_cost_exceeded_cap:{sig.estimated_run_cost_usd:.2f}>={sig.max_run_cost_usd:.2f}",
+        )
+
+    if sig.unexpected_gpu_process:
+        return (
+            GuardState.UNEXPECTED_GPU_PROCESS,
+            GuardDecision.REQUEST_FENCE_OR_ABORT,
+            "confirmed_cause",
+            "unexpected_gpu_compute_process_detected",
+        )
+
     if sig.collector_error:
         return (
             GuardState.INSUFFICIENT_EVIDENCE,
@@ -242,6 +265,21 @@ def _local_gpu(
     return snapshot_to_legacy_dict(snap)
 
 
+def _matching_pids(pattern: str) -> set[int]:
+    if not pattern or not shutil.which("pgrep"):
+        return set()
+    res = subprocess.run(["pgrep", "-f", pattern], shell=False, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return set()
+    pids: set[int] = set()
+    for tok in res.stdout.split():
+        try:
+            pids.add(int(tok))
+        except ValueError:
+            pass
+    return pids
+
+
 def _verify_ckpt(ckpt_dir: str, max_manifest_age_s: Optional[float] = None) -> tuple[bool, str]:
     if not ckpt_dir:
         return True, "no_dir"
@@ -361,20 +399,30 @@ def run_watch_step(
     idle_s: int = 0,
     stall_s: int = 0,
     poll_interval_s: int = 30,
+    elapsed_s: float = 0.0,
+    hourly_rate: float = 1.09,
+    max_run_cost_usd: float = 0.0,
+    expected_process_only: bool = False,
+    compute_apps_override: Optional[tuple] = None,
     cache: ProbeCache = DEFAULT_PROBE_CACHE,
     timeline_jsonl: str = "",
 ) -> tuple[GuardState, GuardDecision, str, str, int, int, dict]:
     loc = _local_gpu(cache=cache)
     util, pwr = loc["max_util"], loc["avg_power_w"]
     stale_metrics = loc["status"] != "fresh"
-    alive = bool(
-        process_pattern
-        and shutil.which("pgrep")
-        and subprocess.run(["pgrep", "-f", process_pattern], shell=False, capture_output=True).returncode == 0
-    )
+    pids = _matching_pids(process_pattern)
+    alive = len(pids) > 0
     done = os.path.exists(done_flag) if done_flag else True
     ckpt_ok, ckpt_info = _verify_ckpt(checkpoint_dir)
     health_ok = _check_health_url(health_url)
+
+    apps = compute_apps_override if compute_apps_override is not None else (
+        query_compute_apps(timeout_s=2.0) if expected_process_only else None
+    )
+    unexpected_proc, unexpected_names = (
+        detect_unexpected_compute_apps(apps, process_pattern, pids) if expected_process_only else (False, ())
+    )
+    est_cost_usd = round((max(0.0, elapsed_s) / 3600.0) * max(0.0, hourly_rate), 4)
 
     next_idle_s = (idle_s + poll_interval_s) if (util is not None and 0.0 <= util < threshold and not alive) else 0
     if util is not None and pwr is not None and util >= 90.0 and active_power_w > 0 and pwr <= 0.48 * active_power_w:
@@ -399,6 +447,9 @@ def run_watch_step(
             next_stall_s,
             workload_type=workload_type,
             stale_metrics=stale_metrics,
+            unexpected_gpu_process=unexpected_proc,
+            estimated_run_cost_usd=est_cost_usd,
+            max_run_cost_usd=max_run_cost_usd,
         ),
         idle_grace_s=idle_mins * 60,
         auto_stop=allow_stop,
@@ -416,6 +467,8 @@ def run_watch_step(
                 "gpu_util_pct": util,
                 "power_w": pwr,
                 "process_alive": alive,
+                "unexpected_gpu_process": unexpected_proc,
+                "estimated_run_cost_usd": est_cost_usd,
                 "checkpoint_verified": ckpt_ok,
                 "state": st.value,
                 "decision": dec.value,
@@ -430,6 +483,9 @@ def run_watch_step(
         "ckpt_info": ckpt_info,
         "util": util,
         "pwr": pwr,
+        "estimated_run_cost_usd": est_cost_usd,
+        "unexpected_gpu_process": unexpected_proc,
+        "unexpected_process_names": unexpected_names,
     }
 
 
@@ -450,6 +506,9 @@ def run_doctor(
     gpu_info = _local_gpu(cache=cache, parent_deadline_monotonic=deadline)
     ckpt_ok, ckpt_info = _verify_ckpt(checkpoint_dir)
 
+    rem_apps = deadline - time.monotonic()
+    apps = query_compute_apps(timeout_s=min(2.0, rem_apps)) if (gpu_info["found"] and rem_apps > 0.1) else None
+
     rem_for_http = deadline - time.monotonic()
     health_ok = _check_health_url(health_url, timeout_s=min(3.0, max(0.1, rem_for_http))) if (health_url and rem_for_http > 0.05) else (not health_url)
     timeout_warn = _audit_timeout_hierarchy(nccl_timeout_s, rpc_timeout_s, kill_grace_s)
@@ -467,6 +526,8 @@ def run_doctor(
         "gpus": gpu_info["gpus"],
         "total_vram_gb": gpu_info["total_vram_gb"],
         "cuda": gpu_info["cuda"],
+        "compute_apps_count": len(apps) if apps is not None else None,
+        "compute_apps": [asdict(a) for a in apps] if apps is not None else None,
         "checkpoint_verified": ckpt_ok,
         "checkpoint_info": ckpt_info,
         "health_ok": health_ok,
@@ -490,6 +551,7 @@ def run_replay_harness(output_path: str = "") -> dict:
         ("nccl_priority_inversion_starve", MultiAxisSignals(96.0, 98.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 220), "spin_wait_suspected", "request_fence_or_abort", "nccl_priority_inversion_starve"),
         ("nccl_2506_teardown_deadlock", MultiAxisSignals(4.0, 48.0, 270.0, 0.0, 0.0, True, False, True, False, False, True, 0, 240, rank_abort_detected=True), "poisoned_zombie_group", "request_fence_or_abort", "nccl_2506_teardown_deadlock"),
         ("mamba2_moe_expert_or_state_collapse", MultiAxisSignals(92.0, 250.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 120, moe_load_max_mean_ratio=1.62, dead_experts=2, state_norm_ratio=14.5), "silent_model_collapse", "request_diagnostic_snapshot", "mamba2_moe_expert_or_state_collapse"),
+        ("rogue_gpu_process_jacking", MultiAxisSignals(99.0, 260.0, 270.0, 0.0, 0.0, True, True, False, False, False, True, 0, 30, unexpected_gpu_process=True), "unexpected_gpu_process", "request_fence_or_abort", "rogue_gpu_process_jacking"),
     ]
 
     results = []
@@ -558,11 +620,13 @@ def main() -> int:
     wt.add_argument("--active-power-w", type=float, default=260.0)
     wt.add_argument("--workload-type", default="training", choices=["training", "inference"])
     wt.add_argument("--process-pattern", default="train.py")
+    wt.add_argument("--expected-process-only", action="store_true", help="Flag unexpected GPU compute processes outside --process-pattern")
     wt.add_argument("--done-flag", default="training.done")
     wt.add_argument("--lock-file", default="checkpoint.lock")
     wt.add_argument("--checkpoint-dir", default="")
     wt.add_argument("--health-url", default="")
     wt.add_argument("--hourly-rate", type=float, default=1.09)
+    wt.add_argument("--max-run-cost-usd", type=float, default=0.0, help="Optional hard spend cap ($) circuit breaker")
     wt.add_argument("--poll-interval-s", type=int, default=30)
     wt.add_argument("--timeline-jsonl", default="", help="Optional local JSONL path for zero-secret pilot timeline history")
     wt.add_argument("--output", default="", help="Optional path to save receipt.json")
@@ -626,6 +690,7 @@ def main() -> int:
     idle_s, stall_s, start_ts = 0, 0, time.time()
     stall_events = []
     while True:
+        elapsed_s = max(0.0, time.time() - start_ts)
         st, dec, conf, reason, idle_s, stall_s, info = run_watch_step(
             workload_type=args.workload_type,
             threshold=args.threshold,
@@ -640,11 +705,31 @@ def main() -> int:
             idle_s=idle_s,
             stall_s=stall_s,
             poll_interval_s=max(1, args.poll_interval_s),
+            elapsed_s=elapsed_s,
+            hourly_rate=args.hourly_rate,
+            max_run_cost_usd=args.max_run_cost_usd,
+            expected_process_only=args.expected_process_only,
             timeline_jsonl=args.timeline_jsonl,
         )
         loc = info["loc"]
-        if st in (GuardState.SPIN_WAIT_SUSPECTED, GuardState.POISONED_ZOMBIE_GROUP, GuardState.HARDWARE_FAILURE, GuardState.SILENT_MODEL_COLLAPSE):
-            stall_events.append({"ts": time.strftime("%H:%M:%S"), "state": st.value, "confidence_tier": conf, "reason": reason, "util": info["util"], "power_w": info["pwr"], "staleness_age_s": loc["staleness_age_s"]})
+        if st in (
+            GuardState.SPIN_WAIT_SUSPECTED,
+            GuardState.POISONED_ZOMBIE_GROUP,
+            GuardState.HARDWARE_FAILURE,
+            GuardState.SILENT_MODEL_COLLAPSE,
+            GuardState.UNEXPECTED_GPU_PROCESS,
+            GuardState.BUDGET_CAP_EXCEEDED,
+        ):
+            stall_events.append({
+                "ts": time.strftime("%H:%M:%S"),
+                "state": st.value,
+                "confidence_tier": conf,
+                "reason": reason,
+                "util": info["util"],
+                "power_w": info["pwr"],
+                "staleness_age_s": loc["staleness_age_s"],
+                "estimated_run_cost_usd": info["estimated_run_cost_usd"],
+            })
 
         if dec in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
             elapsed_mins = round((time.time() - start_ts) / 60.0, 1)
@@ -662,6 +747,8 @@ def main() -> int:
                 "checkpoint_info": info["ckpt_info"],
                 "pod_stop_transport": stop_transport,
                 "elapsed_minutes": elapsed_mins,
+                "estimated_run_cost_usd": info["estimated_run_cost_usd"],
+                "unexpected_process_names": list(info["unexpected_process_names"]),
                 "telemetry_meta": loc["report_metadata"],
                 "stall_events": stall_events[-10:],
                 "estimated_overnight_saved_usd": round(args.hourly_rate * 8.0, 2),
