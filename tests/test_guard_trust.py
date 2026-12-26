@@ -1,3 +1,5 @@
+import hashlib
+import json
 import subprocess
 import time
 
@@ -63,7 +65,7 @@ def test_probe_cache_timeout_vs_error_and_metadata_guard():
     assert doc["read_only"] is True and doc["budget_s"] == 10.0
 
 
-def test_replay_6_fixtures_and_guard_classifier(tmp_path):
+def test_replay_7_fixtures_and_atomic_manifest_guard(tmp_path):
     replay = run_replay_harness()
     assert replay["passed_all_assertions"] is True
     tags = {c["fixture_tag"] for c in replay["cases"] if c["fixture_tag"]}
@@ -74,6 +76,7 @@ def test_replay_6_fixtures_and_guard_classifier(tmp_path):
         "step_budget_exhaustion_leak",
         "nccl_priority_inversion_starve",
         "nccl_2506_teardown_deadlock",
+        "mamba2_moe_expert_or_state_collapse",
     }
 
     st, dec = classify_stall_and_decide(
@@ -86,6 +89,15 @@ def test_replay_6_fixtures_and_guard_classifier(tmp_path):
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     assert verify_checkpoint_dir(str(ckpt))[0] is False
-    (ckpt / "model.safetensors").write_bytes(b"ok")
+    payload = b"ok"
+    (ckpt / "model.safetensors").write_bytes(payload)
+    manifest = ckpt / "checkpoint_manifest.json"
+    manifest.write_text(json.dumps({"status": "in_progress"}), encoding="utf-8")
+    assert verify_checkpoint_dir(str(ckpt))[0] is False
+
+    manifest.write_text(
+        json.dumps({"status": "completed", "filename": "model.safetensors", "sha256": hashlib.sha256(payload).hexdigest()}),
+        encoding="utf-8",
+    )
     ok, info = verify_checkpoint_dir(str(ckpt))
     assert ok is True and "sha256:" in info

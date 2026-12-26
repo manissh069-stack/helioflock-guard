@@ -3,13 +3,14 @@ HelioFlock IdleGuard V4.5 - Zero-Signup Pod Watchdog, Static/Live Telemetry & 3-
 MIT License | shell=False | Read-only default | Zero outbound data unless --consent-telemetry is passed.
 """
 import argparse
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -303,14 +304,40 @@ def compute_file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def verify_checkpoint_dir(ckpt_dir: str, r2_bucket: str = "", job_id: str = "") -> tuple[bool, str]:
+def verify_checkpoint_dir(
+    ckpt_dir: str,
+    r2_bucket: str = "",
+    job_id: str = "",
+    max_manifest_age_s: Optional[float] = None,
+) -> tuple[bool, str]:
     if not ckpt_dir:
         return True, "no_dir_specified"
     if not os.path.isdir(ckpt_dir):
         return False, "missing_checkpoint_dir"
+
+    manifest_path = os.path.join(ckpt_dir, "checkpoint_manifest.json")
+    manifest_data: Optional[dict] = None
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                manifest_data = json.load(mf)
+        except Exception:
+            return False, "corrupt_checkpoint_manifest"
+        if manifest_data.get("status") not in ("completed", "committed"):
+            return False, f"manifest_not_completed:{manifest_data.get('status')}"
+        if max_manifest_age_s is not None and manifest_data.get("completed_at_utc"):
+            try:
+                ts = datetime.fromisoformat(str(manifest_data["completed_at_utc"]).replace("Z", "+00:00")).timestamp()
+                if max(0.0, time.time() - ts) > max_manifest_age_s:
+                    return False, "stale_checkpoint_manifest"
+            except Exception:
+                return False, "invalid_manifest_timestamp"
+
     valid_files = []
     for root, _, files in os.walk(ckpt_dir):
         for f in files:
+            if f == "checkpoint_manifest.json":
+                continue
             if f.endswith((".pt", ".pth", ".safetensors", ".bin", ".json")):
                 full = os.path.join(root, f)
                 size = os.path.getsize(full)
@@ -320,15 +347,30 @@ def verify_checkpoint_dir(ckpt_dir: str, r2_bucket: str = "", job_id: str = "") 
         return False, "no_nonempty_checkpoint_found"
     valid_files.sort(reverse=True)
     local_size, best_path = valid_files[0]
-    digest_short = compute_file_sha256(best_path)[:12]
+    full_digest = compute_file_sha256(best_path)
+    digest_short = full_digest[:12]
+
+    if manifest_data and manifest_data.get("sha256") and manifest_data.get("filename") == os.path.basename(best_path):
+        if manifest_data["sha256"] != full_digest:
+            return False, f"manifest_sha256_mismatch:{os.path.basename(best_path)}"
+
     if r2_bucket and job_id:
         try:
             import boto3
             acct = os.getenv("R2_ACCOUNT_ID", "").strip()
-            s3 = boto3.client("s3", endpoint_url=f"https://{acct}.r2.cloudflarestorage.com" if acct else None, aws_access_key_id=os.getenv("R2_ACCESS_KEY_ID", ""), aws_secret_access_key=os.getenv("R2_SECRET_ACCESS_KEY", ""))
+            s3 = boto3.client(
+                "s3",
+                endpoint_url=f"https://{acct}.r2.cloudflarestorage.com" if acct else None,
+                aws_access_key_id=os.getenv("R2_ACCESS_KEY_ID", ""),
+                aws_secret_access_key=os.getenv("R2_SECRET_ACCESS_KEY", ""),
+            )
             head = s3.head_object(Bucket=r2_bucket, Key=f"checkpoints/{job_id}/{os.path.basename(best_path)}")
             if int(head.get("ContentLength", -1)) != local_size:
                 return False, f"remote_size_mismatch:{os.path.basename(best_path)}"
+            if os.path.isfile(manifest_path):
+                m_head = s3.head_object(Bucket=r2_bucket, Key=f"checkpoints/{job_id}/checkpoint_manifest.json")
+                if int(m_head.get("ContentLength", -1)) != os.path.getsize(manifest_path):
+                    return False, "remote_manifest_size_mismatch"
         except Exception:
             return False, f"remote_verify_failed:{os.path.basename(best_path)}"
     return True, f"{os.path.basename(best_path)} ({local_size}B, sha256:{digest_short})"
@@ -349,6 +391,34 @@ def training_process_alive(pattern: str) -> bool:
     if not pattern or not shutil.which("pgrep"):
         return False
     return subprocess.run(["pgrep", "-f", pattern], shell=False, capture_output=True, text=True, check=False).returncode == 0
+
+
+def stop_runpod_pod_safe(pod_id: str, dry_run: bool = False) -> str:
+    """Stops pod via runpodctl or GraphQL Bearer fallback (never hits retired RunPod REST v1)."""
+    if dry_run or not pod_id:
+        return "dry_run" if dry_run else "no_pod_id"
+    if shutil.which("runpodctl"):
+        rc = subprocess.run(["runpodctl", "stop", "pod", pod_id], shell=False, check=False).returncode
+        if rc == 0:
+            return "runpodctl"
+    rp_key = os.getenv("RUNPOD_API_KEY", "").strip()
+    if rp_key:
+        try:
+            body = json.dumps({
+                "query": "mutation StopPod($input: PodStopInput!) { podStop(input: $input) { id desiredStatus } }",
+                "variables": {"input": {"podId": pod_id}},
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.runpod.io/graphql",
+                data=body,
+                headers={"Authorization": f"Bearer {rp_key}", "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if 200 <= resp.status < 300:
+                    return "graphql_fallback"
+        except Exception:
+            return "stop_failed"
+    return "no_stop_transport"
 
 
 def send_webhook(url: str, msg: str):
@@ -390,6 +460,7 @@ def main():
     p.add_argument("--checkpoint-dir", default="")
     p.add_argument("--r2-bucket", default="")
     p.add_argument("--job-id", default="")
+    p.add_argument("--max-manifest-age-s", type=float, default=1500.0)
     p.add_argument("--allow-stop", action="store_true")
     p.add_argument("--webhook", default="")
     p.add_argument("--dry-run", action="store_true")
@@ -405,6 +476,14 @@ def main():
     p.add_argument("--boot-seconds", type=float, default=0.0)
     args = p.parse_args()
 
+    sigterm_received = False
+
+    def _on_sigterm(_signum, _frame):
+        nonlocal sigterm_received
+        sigterm_received = True
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
     api_key = (args.api_key or os.getenv("HELIOFLOCK_API_KEY", "")).strip()
     start_ts, idle_seconds, stall_seconds = time.time(), 0, 0
     print(f"[IdleGuard V4.5] Watching GPU (<{args.threshold}% for {args.idle_mins}m, auto_stop={args.allow_stop})", flush=True)
@@ -417,7 +496,12 @@ def main():
         alive = training_process_alive(args.process_pattern)
         ckpt_busy = os.path.exists(args.lock_file)
         done = os.path.exists(args.done_flag) if args.done_flag else True
-        ckpt_ok, ckpt_info = verify_checkpoint_dir(args.checkpoint_dir, args.r2_bucket, args.job_id)
+        ckpt_ok, ckpt_info = verify_checkpoint_dir(
+            args.checkpoint_dir,
+            args.r2_bucket,
+            args.job_id,
+            max_manifest_age_s=args.max_manifest_age_s if sigterm_received else None,
+        )
 
         idle_seconds = (idle_seconds + 30) if (not stale and 0.0 <= util < args.threshold and not alive) else 0
         stall_seconds = (stall_seconds + 30) if (not stale and util >= 90.0 and args.active_power_w > 0 and pwr <= 0.48 * args.active_power_w) else 0
@@ -426,16 +510,37 @@ def main():
             GuardSignals(util, alive, ckpt_busy, done, idle_seconds, ckpt_ok, pwr, args.active_power_w, 1.0 if alive else 0.0, 0.0, True, True, stall_seconds, stale_metrics=stale),
             args.idle_mins * 60, args.allow_stop,
         )
-        print(f"[IdleGuard V4.5] state={state.value} conf={conf} util={util}% pwr={pwr}W stale={stale} ckpt={ckpt_info} -> {decision.value}", flush=True)
+        print(f"[IdleGuard V4.5] state={state.value} conf={conf} util={util}% pwr={pwr}W stale={stale} sigterm={sigterm_received} ckpt={ckpt_info} -> {decision.value}", flush=True)
+
+        if sigterm_received and not ckpt_ok:
+            receipt = {
+                "state": GuardState.NEEDS_HUMAN.value,
+                "decision": GuardDecision.NEEDS_HUMAN.value,
+                "confidence_tier": "insufficient_evidence",
+                "sigterm_received": True,
+                "sigterm_checkpoint_manifest_verified": False,
+                "checkpoint": ckpt_info,
+                "telemetry_meta": snap.to_report_metadata(),
+            }
+            if args.output:
+                with open(args.output, "w", encoding="utf-8") as f:
+                    json.dump(receipt, f, indent=2)
+            send_webhook(args.webhook, f"[HelioFlock IdleGuard] SIGTERM caught without verified R2/local manifest ({ckpt_info}) -> NEEDS_HUMAN.")
+            break
 
         if decision in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
             actual_hrs = round((time.time() - start_ts) / 3600.0, 2)
+            pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
+            stop_transport = stop_runpod_pod_safe(pod_id, dry_run=(not args.allow_stop or args.dry_run))
             receipt = {
                 "state": state.value,
                 "decision": decision.value,
                 "confidence_tier": conf,
+                "sigterm_received": sigterm_received,
+                "sigterm_checkpoint_manifest_verified": ckpt_ok,
                 "checkpoint": ckpt_info,
                 "actual_hours": actual_hrs,
+                "pod_stop_transport": stop_transport,
                 "telemetry_meta": snap.to_report_metadata(),
                 "estimated_overnight_saved_usd": round(args.hourly_rate * 8.0, 2),
             }
@@ -446,9 +551,6 @@ def main():
                 crash = "other" if state == GuardState.SPIN_WAIT_SUSPECTED else "none"
                 report_consented_outcome(args.server, api_key, args.model_size, args.task_type, args.gpu_name, args.predicted_hours, actual_hrs, args.hourly_rate, args.boot_seconds, crash)
             send_webhook(args.webhook, f"[HelioFlock IdleGuard] {state.value} ({conf}, {ckpt_info}). Action={decision.value}.")
-            pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
-            if args.allow_stop and not args.dry_run and pod_id and shutil.which("runpodctl"):
-                subprocess.run(["runpodctl", "stop", "pod", pod_id], shell=False, check=False)
             break
         elif decision == GuardDecision.NEEDS_HUMAN and idle_seconds == 30:
             send_webhook(args.webhook, f"[HelioFlock IdleGuard] Idle check -> NEEDS_HUMAN ({ckpt_info}, done={done}).")

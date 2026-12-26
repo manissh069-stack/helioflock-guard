@@ -83,6 +83,15 @@ FIXTURE_REGISTRY: dict[str, FixtureSpec] = {
         summary="Rank dies or fails to reach teardown; surviving ranks block in communicator finalization.",
         source_ref="NVIDIA NCCL #2506 (opened Oct 22, 2026)",
     ),
+    "mamba2_moe_expert_or_state_collapse": FixtureSpec(
+        tag="mamba2_moe_expert_or_state_collapse",
+        category="gpu_spin_wait",
+        detector_must_establish="GPU util appears active under [Mamba-2 + MoE] FP8, yet dead experts (>0), MoE load imbalance (>1.25), or state norm blowup ruins useful work.",
+        expected_confidence_tier="confirmed_cause",
+        expected_state="silent_model_collapse",
+        expected_decision="request_diagnostic_snapshot",
+        summary="Hybrid [Mamba-2 + MoE] FP8 dead experts, load ratio > 1.25, or unbounded state norm across 8k->32k->64k.",
+    ),
 }
 
 

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -19,7 +21,6 @@ from helioflock_guard.probe import (
     DEFAULT_PROBE_CACHE,
     DEFAULT_PROBE_TIMEOUT_S,
     ProbeCache,
-    build_persistent_report_metadata,
     format_age_duration,
     run_nvidia_smi_probe,
     snapshot_to_legacy_dict,
@@ -32,6 +33,7 @@ class GuardState(str, Enum):
     SPIN_WAIT_SUSPECTED = "spin_wait_suspected"
     POISONED_ZOMBIE_GROUP = "poisoned_zombie_group"
     HARNESS_BUFFER_OVERWRITE = "harness_buffer_overwrite"
+    SILENT_MODEL_COLLAPSE = "silent_model_collapse"
     INFERENCE_BOTTLENECK = "inference_bottleneck"
     HARDWARE_FAILURE = "hardware_failure"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
@@ -62,8 +64,7 @@ class MultiAxisSignals:
     checkpoint_verified: bool
     idle_seconds: int
     stall_seconds: int
-    # Optional workload-aware & fixture signals (appended with defaults for full backward compatibility)
-    workload_type: str = "training"  # "training" | "inference"
+    workload_type: str = "training"
     request_rate_rps: float = 0.0
     queue_depth: int = 0
     kv_vram_growth_mb: float = 0.0
@@ -72,6 +73,9 @@ class MultiAxisSignals:
     collector_error: Optional[str] = None
     buffer_alias_suspected: bool = False
     hardware_fault_detected: bool = False
+    moe_load_max_mean_ratio: Optional[float] = None
+    dead_experts: int = 0
+    state_norm_ratio: Optional[float] = None
 
 
 def classify_with_evidence(
@@ -119,6 +123,18 @@ def classify_with_evidence(
             GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT,
             "probable_cause",
             "compiled_output_buffer_aliasing_detected",
+        )
+
+    if (
+        sig.dead_experts > 0
+        or (sig.moe_load_max_mean_ratio is not None and sig.moe_load_max_mean_ratio > 1.25)
+        or (sig.state_norm_ratio is not None and (math.isnan(sig.state_norm_ratio) or math.isinf(sig.state_norm_ratio) or sig.state_norm_ratio >= 10.0))
+    ):
+        return (
+            GuardState.SILENT_MODEL_COLLAPSE,
+            GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT,
+            "confirmed_cause",
+            "mamba2_moe_dead_experts_or_state_blowup",
         )
 
     if sig.rank_abort_detected or (
@@ -226,14 +242,35 @@ def _local_gpu(
     return snapshot_to_legacy_dict(snap)
 
 
-def _verify_ckpt(ckpt_dir: str) -> tuple[bool, str]:
+def _verify_ckpt(ckpt_dir: str, max_manifest_age_s: Optional[float] = None) -> tuple[bool, str]:
     if not ckpt_dir:
         return True, "no_dir"
     if not os.path.isdir(ckpt_dir):
         return False, "missing_dir"
+
+    manifest_path = os.path.join(ckpt_dir, "checkpoint_manifest.json")
+    manifest_data = None
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                manifest_data = json.load(mf)
+        except Exception:
+            return False, "corrupt_checkpoint_manifest"
+        if manifest_data.get("status") not in ("completed", "committed"):
+            return False, f"manifest_not_completed:{manifest_data.get('status')}"
+        if max_manifest_age_s is not None and manifest_data.get("completed_at_utc"):
+            try:
+                ts = datetime.fromisoformat(str(manifest_data["completed_at_utc"]).replace("Z", "+00:00")).timestamp()
+                if max(0.0, time.time() - ts) > max_manifest_age_s:
+                    return False, "stale_checkpoint_manifest"
+            except Exception:
+                return False, "invalid_manifest_timestamp"
+
     files = []
     for r, _, fs in os.walk(ckpt_dir):
         for f in fs:
+            if f == "checkpoint_manifest.json":
+                continue
             if f.endswith((".pt", ".pth", ".safetensors", ".bin", ".json")):
                 p = os.path.join(r, f)
                 sz = os.path.getsize(p)
@@ -246,7 +283,38 @@ def _verify_ckpt(ckpt_dir: str) -> tuple[bool, str]:
     with open(files[0][1], "rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
-    return True, f"{os.path.basename(files[0][1])} ({files[0][0]}B, sha256:{h.hexdigest()[:12]})"
+    digest = h.hexdigest()
+    if manifest_data and manifest_data.get("sha256") and manifest_data.get("filename") == os.path.basename(files[0][1]):
+        if manifest_data["sha256"] != digest:
+            return False, "manifest_sha256_mismatch"
+    return True, f"{os.path.basename(files[0][1])} ({files[0][0]}B, sha256:{digest[:12]})"
+
+
+def _stop_pod_safe(pod_id: str, dry_run: bool = False) -> str:
+    """Stop pod via runpodctl or RunPod GraphQL Bearer fallback (no retired REST v1 endpoints)."""
+    if dry_run or not pod_id:
+        return "dry_run" if dry_run else "no_pod_id"
+    if shutil.which("runpodctl"):
+        if subprocess.run(["runpodctl", "stop", "pod", pod_id], shell=False, check=False).returncode == 0:
+            return "runpodctl"
+    rp_key = os.getenv("RUNPOD_API_KEY", "").strip()
+    if rp_key:
+        try:
+            body = json.dumps({
+                "query": "mutation StopPod($input: PodStopInput!) { podStop(input: $input) { id desiredStatus } }",
+                "variables": {"input": {"podId": pod_id}},
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.runpod.io/graphql",
+                data=body,
+                headers={"Authorization": f"Bearer {rp_key}", "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if 200 <= resp.status < 300:
+                    return "graphql_fallback"
+        except Exception:
+            return "stop_failed"
+    return "no_stop_transport"
 
 
 def _check_health_url(url: str, timeout_s: float = 3.0) -> bool:
@@ -317,13 +385,13 @@ def run_replay_harness(output_path: str = "") -> dict:
         ("A_spin_wait_100pct_low_power", MultiAxisSignals(100.0, 94.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 200), "spin_wait_suspected", "request_fence_or_abort", None),
         ("B_io_bound_slow_prefill", MultiAxisSignals(18.0, 110.0, 270.0, 0.0, 512_000_000.0, True, True, True, False, False, True, 0, 200), "io_bound_slow", "keep_running", None),
         ("C_zombie_200_dead_peer", MultiAxisSignals(0.0, 42.0, 270.0, 0.0, 0.0, True, False, True, False, False, True, 0, 200), "poisoned_zombie_group", "request_fence_or_abort", None),
-        # 5 requested fixture tags + NVIDIA NCCL #2506 public fixture
         ("harness_buffer_overwrite", MultiAxisSignals(88.0, 195.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 60, buffer_alias_suspected=True), "harness_buffer_overwrite", "request_diagnostic_snapshot", "harness_buffer_overwrite"),
         ("audit_serialization_fault", MultiAxisSignals(None, None, 270.0, 0.0, 0.0, True, True, True, False, False, False, 0, 0, stale_metrics=True, collector_error="TypeError: cannot pickle cuda tensor"), "insufficient_evidence", "needs_human", "audit_serialization_fault"),
         ("grouped_chunk_rank_abort_hang", MultiAxisSignals(12.0, 55.0, 270.0, 0.0, 0.0, True, False, True, False, False, True, 0, 210, rank_abort_detected=True), "poisoned_zombie_group", "request_fence_or_abort", "grouped_chunk_rank_abort_hang"),
         ("step_budget_exhaustion_leak", MultiAxisSignals(24.0, 115.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 90, workload_type="inference", request_rate_rps=0.0, queue_depth=14, kv_vram_growth_mb=2048.0), "inference_bottleneck", "request_diagnostic_snapshot", "step_budget_exhaustion_leak"),
         ("nccl_priority_inversion_starve", MultiAxisSignals(96.0, 98.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 220), "spin_wait_suspected", "request_fence_or_abort", "nccl_priority_inversion_starve"),
         ("nccl_2506_teardown_deadlock", MultiAxisSignals(4.0, 48.0, 270.0, 0.0, 0.0, True, False, True, False, False, True, 0, 240, rank_abort_detected=True), "poisoned_zombie_group", "request_fence_or_abort", "nccl_2506_teardown_deadlock"),
+        ("mamba2_moe_expert_or_state_collapse", MultiAxisSignals(92.0, 250.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 120, moe_load_max_mean_ratio=1.62, dead_experts=2, state_norm_ratio=14.5), "silent_model_collapse", "request_diagnostic_snapshot", "mamba2_moe_expert_or_state_collapse"),
     ]
 
     results = []
@@ -493,11 +561,13 @@ def main() -> int:
             idle_grace_s=args.idle_mins * 60,
             auto_stop=args.allow_stop,
         )
-        if st in (GuardState.SPIN_WAIT_SUSPECTED, GuardState.POISONED_ZOMBIE_GROUP, GuardState.HARDWARE_FAILURE):
+        if st in (GuardState.SPIN_WAIT_SUSPECTED, GuardState.POISONED_ZOMBIE_GROUP, GuardState.HARDWARE_FAILURE, GuardState.SILENT_MODEL_COLLAPSE):
             stall_events.append({"ts": time.strftime("%H:%M:%S"), "state": st.value, "confidence_tier": conf, "reason": reason, "util": util, "power_w": pwr, "staleness_age_s": loc["staleness_age_s"]})
 
         if dec in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
             elapsed_mins = round((time.time() - start_ts) / 60.0, 1)
+            pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
+            stop_transport = _stop_pod_safe(pod_id, dry_run=(not args.allow_stop or args.dry_run))
             receipt = {
                 "receipt_type": "HelioFlock IdleGuard Run Receipt",
                 "version": "0.5.0",
@@ -508,6 +578,7 @@ def main() -> int:
                 "evidence_reason": reason,
                 "checkpoint_verified": ckpt_ok,
                 "checkpoint_info": ckpt_info,
+                "pod_stop_transport": stop_transport,
                 "elapsed_minutes": elapsed_mins,
                 "telemetry_meta": loc["report_metadata"],
                 "stall_events": stall_events[-10:],
@@ -517,8 +588,5 @@ def main() -> int:
                 with open(args.output, "w", encoding="utf-8") as f:
                     json.dump(receipt, f, indent=2)
             print(f"[helioflock-guard] {st.value} ({conf}) -> {dec.value} ({ckpt_info})")
-            pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
-            if args.allow_stop and not args.dry_run and pod_id and shutil.which("runpodctl"):
-                subprocess.run(["runpodctl", "stop", "pod", pod_id], shell=False, check=False)
             return 0
         time.sleep(30)
