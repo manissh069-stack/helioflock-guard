@@ -1,0 +1,35 @@
+{
+  "receipt_type": "HelioFlock Guard Doctor Receipt",
+  "version": "0.5.0",
+  "read_only": true,
+  "budget_s": 10.0,
+  "elapsed_s": 0.478,
+  "gpu_probe_status": "fresh",
+  "staleness_age_display": "0.0s",
+  "telemetry_meta": {
+    "driver_version": "580.178.04",
+    "driver_verified": true,
+    "is_kept_fallback": false,
+    "staleness_age_s": 0.0,
+    "devices_read_at": "2026-12-27T09:21:23.391787Z",
+    "read_at": "2026-12-27T09:21:23.391787Z",
+    "evidence_reason": "probe_ok"
+  },
+  "gpus": [
+    "Tesla T4",
+    "Tesla T4"
+  ],
+  "total_vram_gb": 30.0,
+  "free_vram_mb_per_card": [
+    14912,
+    14912
+  ],
+  "cuda": 13.0,
+  "compute_app_visibility": "full",
+  "compute_apps_count": 0,
+  "compute_apps": [],
+  "checkpoint_verified": true,
+  "checkpoint_info": "no_dir",
+  "health_ok": true,
+  "timeout_warning": "WATCHDOG SHADOWING: TORCH_NCCL_TIMEOUT (300s) >= RPC timeout (290s); engine may exit before NCCL flight-recorder dump."
+}
