@@ -34,3 +34,9 @@ helioflock-guard preflight --model 32B --task qlora_4bit --cloud hf --gpu-count 
 
 # 4. Safe IdleGuard inside your pod (read-only unless --allow-stop is explicitly passed)
 helioflock-guard watch --dry-run --checkpoint-dir ./checkpoints --hourly-rate 2.89 --max-run-cost-usd 250 --timeline-jsonl pilot_timeline.jsonl --output receipt.json
+
+## Verified Hardware Receipt (2× NVIDIA T4 — Kaggle)
+- **Host GPUs:** 2× Tesla T4 (`15360 MiB` total / `14912 MiB` free each, driver `580.178.04`)
+- **CLI / Replay:** `helioflock-guard` `v0.5.0` — `passed_all_assertions: true` (12/12 scenarios & fixtures)
+- **Artifacts:** [`receipts/kaggle-2x-t4-smoke-test.txt`](receipts/kaggle-2x-t4-smoke-test.txt), [`receipts/kaggle-2x-t4-doctor.txt`](receipts/kaggle-2x-t4-doctor.txt), [`receipts/kaggle-2x-t4-replay.json`](receipts/kaggle-2x-t4-replay.json)
+- **Scope note:** `eval/run_hw_bench.py` is not yet in the repo, so replay assertions reflect fixture/synthetic signals alongside real 2× T4 host telemetry rather than an end-to-end GPU training run.
