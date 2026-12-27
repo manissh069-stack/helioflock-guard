@@ -2,6 +2,7 @@ import hashlib
 import json
 import subprocess
 import time
+import urllib.error
 
 from guard import (
     GuardDecision,
@@ -16,6 +17,7 @@ from helioflock_guard.cli import (
     GuardState as CliGuardState,
     _stop_pod_safe,
     _stop_reason_for_state,
+    _verify_ckpt,
     run_doctor,
     run_replay_harness,
     run_watch_step,
@@ -30,6 +32,7 @@ from helioflock_guard.probe import (
     build_persistent_report_metadata,
     clamp_age_seconds,
     detect_unexpected_compute_apps,
+    plan_per_card_vram,
 )
 
 
@@ -83,7 +86,7 @@ def test_probe_cache_timeout_vs_error_and_metadata_guard():
     assert doc["read_only"] is True and doc["budget_s"] == 10.0
 
 
-def test_replay_8_fixtures_and_atomic_manifest_guard(tmp_path):
+def test_replay_9_fixtures_and_atomic_manifest_guard(tmp_path):
     replay = run_replay_harness()
     assert replay["passed_all_assertions"] is True
     tags = {c["fixture_tag"] for c in replay["cases"] if c["fixture_tag"]}
@@ -96,6 +99,7 @@ def test_replay_8_fixtures_and_atomic_manifest_guard(tmp_path):
         "nccl_2506_teardown_deadlock",
         "mamba2_moe_expert_or_state_collapse",
         "rogue_gpu_process_jacking",
+        "sum_only_vram_overbook",
     }
 
     st, dec = classify_stall_and_decide(
@@ -171,8 +175,7 @@ def test_unexpected_gpu_process_and_budget_cap_guard(tmp_path):
     assert conf_cap == "confirmed_cause" and "30.00>=25.00" in reason_cap
 
 
-def test_pid_namespace_not_found_and_graphql_error_verification(monkeypatch):
-    # 1. [Not Found] in container without shared PID namespace must NOT trigger UNEXPECTED_GPU_PROCESS
+def test_pid_namespace_not_found_and_runpod_v2_vs_graphql(monkeypatch):
     masked_apps = (ComputeApp(pid=1234, process_name="[Not Found]", used_vram_mb=8000),)
     analysis = analyze_compute_apps(masked_apps, expected_pattern="train.py")
     assert analysis.unexpected_detected is False and analysis.unattributed_detected is True
@@ -187,13 +190,12 @@ def test_pid_namespace_not_found_and_graphql_error_verification(monkeypatch):
     assert info["compute_app_visibility"] == "pid_namespace_masked"
     assert st == CliGuardState.INSUFFICIENT_EVIDENCE and dec == CliGuardDecision.NEEDS_HUMAN and conf == "insufficient_evidence"
     assert reason == "compute_app_pid_namespace_masked"
-
-    # 2. Spend-cap stop_reason is distinct from stall/idle
     assert _stop_reason_for_state(CliGuardState.BUDGET_CAP_EXCEEDED) == "max_run_cost_usd_reached"
 
-    # 3. GraphQL HTTP 200 with "errors" (e.g. Spot pod cannot podStop) must NOT silently succeed
     class FakeResp:
-        status = 200
+        def __init__(self, status, body):
+            self.status = status
+            self._body = body
 
         def __enter__(self):
             return self
@@ -202,12 +204,48 @@ def test_pid_namespace_not_found_and_graphql_error_verification(monkeypatch):
             pass
 
         def read(self):
-            return b'{"errors":[{"message":"Spot pods cannot be stopped"}]}'
+            return self._body
 
     monkeypatch.setenv("RUNPOD_API_KEY", "rp_test_key")
     monkeypatch.setattr("shutil.which", lambda _cmd: None)
-    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=10: FakeResp())
 
-    transport, verified, err_note = _stop_pod_safe("pod-spot-1", dry_run=False)
-    assert transport == "stop_failed_graphql_error" and verified is False and "Spot pods" in err_note
+    # 1) On-demand pod succeeds via REST v2 /v2/pods/{id}/action
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=10: FakeResp(200, b'{"status":"STOPPED"}'))
+    tr_v2, ok_v2, err_v2 = _stop_pod_safe("pod-od-1", dry_run=False, action="stop")
+    assert tr_v2 == "rest_v2_stop" and ok_v2 is True and err_v2 is None
+    assert stop_runpod_pod_safe("pod-od-1", dry_run=False, action="terminate") == "rest_v2_terminate"
+
+    # 2) Legacy Spot pod missing on v2 (404) falls back to GraphQL and catches JSON errors loudly
+    def spot_urlopen(req, timeout=10):
+        if "/v2/" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 404, "Not on v2", {}, None)
+        return FakeResp(200, b'{"errors":[{"message":"Spot pods cannot be stopped"}]}')
+
+    monkeypatch.setattr("urllib.request.urlopen", spot_urlopen)
+    tr_sp, ok_sp, err_sp = _stop_pod_safe("pod-spot-1", dry_run=False)
+    assert tr_sp == "stop_failed_graphql_error" and ok_sp is False and "Spot pods" in err_sp
     assert stop_runpod_pod_safe("pod-spot-1", dry_run=False) == "stop_failed_graphql_error"
+
+
+def test_gpustack_7517_per_card_vram_and_573_pointer_last_latest(tmp_path):
+    # gpustack#7517: 4x16 GiB worker, card 3 has 0 GiB free, 40 GiB model
+    fixed = plan_per_card_vram([16384, 16384, 16384, 0], required_vram_mb=40960, fixed_gpu_count=4)
+    assert fixed.ok is False and fixed.reason == "insufficient_per_card_vram"
+
+    auto = plan_per_card_vram([16384, 16384, 16384, 0], required_vram_mb=40960, fixed_gpu_count=None)
+    assert auto.ok is True and auto.selected_indices == (0, 1, 2)
+
+    # #573: pointer-last LATEST + partial .tmp / uncommitted newer slot-* check
+    ckpt = tmp_path / "ckpt_573"
+    slot1 = ckpt / "slot-0001"
+    slot1.mkdir(parents=True)
+    (slot1 / "model.safetensors").write_bytes(b"weights_ok")
+    (ckpt / "LATEST").write_text("slot-0001", encoding="utf-8")
+    assert _verify_ckpt(str(ckpt))[0] is True
+    assert verify_checkpoint_dir(str(ckpt))[0] is True
+
+    slot2 = ckpt / "slot-0002"
+    slot2.mkdir()
+    (slot2 / "model.safetensors.tmp").write_bytes(b"partial")
+    assert _verify_ckpt(str(ckpt)) == (False, "partial_checkpoint_upload_detected")
+    assert verify_checkpoint_dir(str(ckpt)) == (False, "partial_checkpoint_upload_detected")

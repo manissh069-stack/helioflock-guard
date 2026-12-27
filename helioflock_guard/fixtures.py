@@ -25,6 +25,7 @@ FIXTURE_CATEGORY_CONTRACTS: dict[str, str] = {
     "hardware_failure": "Establish GPU or interconnect reports abnormal health.",
     "telemetry_integrity": "Establish telemetry/audit integrity failed; emit insufficient_evidence instead of guessing.",
     "unauthorized_compute": "Establish an unexpected compute process or runaway spend cap exceeded policy.",
+    "preflight_admission": "Establish per-card free VRAM fails even-share admission despite sufficient aggregate node VRAM.",
 }
 
 
@@ -101,6 +102,16 @@ FIXTURE_REGISTRY: dict[str, FixtureSpec] = {
         expected_state="unexpected_gpu_process",
         expected_decision="request_fence_or_abort",
         summary="Unauthorized or rogue compute process detected on GPU outside expected workload pattern.",
+    ),
+    "sum_only_vram_overbook": FixtureSpec(
+        tag="sum_only_vram_overbook",
+        category="preflight_admission",
+        detector_must_establish="Reject pre-launch admission when aggregate node VRAM fits (48 GiB >= 40 GiB) yet one card has 0 GiB free; fail fast on fixed world_size.",
+        expected_confidence_tier="confirmed_cause",
+        expected_state="per_card_vram_overbook",
+        expected_decision="needs_human",
+        summary="Aggregate sum(free_vram) passes 40 GiB on 4x16 GiB worker even when card 3 has 0 GiB free, causing OOM.",
+        source_ref="gpustack/gpustack#7517",
     ),
 }
 

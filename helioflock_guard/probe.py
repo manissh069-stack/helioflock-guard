@@ -7,7 +7,7 @@ import re
 import subprocess
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 DEFAULT_PROBE_TIMEOUT_S = 5.0
 DEFAULT_DOCTOR_BUDGET_S = 10.0
@@ -55,6 +55,17 @@ class ComputeAppAnalysis:
 
 
 @dataclass(frozen=True)
+class PerCardVramPlan:
+    """Per-card VRAM admission result preventing sum-only overbooking (gpustack#7517)."""
+
+    ok: bool
+    mode: str  # "auto_select" | "fixed_count"
+    selected_indices: tuple[int, ...]
+    per_card_share_mb: float
+    reason: str
+
+
+@dataclass(frozen=True)
 class RawProbeResult:
     driver_version: str
     cuda_version: Optional[float]
@@ -95,6 +106,57 @@ class PersistentReportMetadata:
         return asdict(self)
 
 
+def plan_per_card_vram(
+    free_vram_mb_per_card: Sequence[Optional[int]],
+    required_vram_mb: float,
+    fixed_gpu_count: Optional[int] = None,
+) -> PerCardVramPlan:
+    """
+    gpustack#7517 admission invariant:
+    - Fixed GPU count: never silently shrink world_size; fail fast with insufficient_per_card_vram.
+    - Auto-select: drop tightest card(s) and recalculate even slice until all remaining cards fit,
+      preserving original GPU placement order.
+    """
+    if required_vram_mb <= 0:
+        indices = tuple(range(len(free_vram_mb_per_card)))
+        return PerCardVramPlan(True, "fixed_count" if fixed_gpu_count else "auto_select", indices, 0.0, "zero_vram_required")
+
+    if any(v is None for v in free_vram_mb_per_card):
+        return PerCardVramPlan(
+            ok=False,
+            mode="fixed_count" if fixed_gpu_count else "auto_select",
+            selected_indices=(),
+            per_card_share_mb=0.0,
+            reason="unverified_per_card_free_vram",
+        )
+
+    cards = [(idx, int(val)) for idx, val in enumerate(free_vram_mb_per_card) if val is not None]
+
+    if fixed_gpu_count is not None:
+        if fixed_gpu_count <= 0 or len(cards) < fixed_gpu_count:
+            return PerCardVramPlan(False, "fixed_count", (), 0.0, "insufficient_per_card_vram")
+        # Pick top fixed_gpu_count by free VRAM, preserve original card order, verify every card holds even share
+        chosen = sorted(cards, key=lambda c: (-c[1], c[0]))[:fixed_gpu_count]
+        chosen.sort(key=lambda c: c[0])
+        share = round(required_vram_mb / float(fixed_gpu_count), 1)
+        if all(free_mb >= share for _, free_mb in chosen):
+            return PerCardVramPlan(True, "fixed_count", tuple(idx for idx, _ in chosen), share, "per_card_vram_ok")
+        return PerCardVramPlan(False, "fixed_count", (), share, "insufficient_per_card_vram")
+
+    # Auto-select: drop tightest card(s) iteratively until every remaining card fits even share
+    remaining = list(cards)
+    while remaining:
+        share = round(required_vram_mb / float(len(remaining)), 1)
+        if all(free_mb >= share for _, free_mb in remaining):
+            remaining.sort(key=lambda c: c[0])
+            return PerCardVramPlan(True, "auto_select", tuple(idx for idx, _ in remaining), share, "per_card_vram_ok")
+        # Drop the tightest card (lowest free_mb; tie-break higher index)
+        tightest = min(remaining, key=lambda c: (c[1], -c[0]))
+        remaining.remove(tightest)
+
+    return PerCardVramPlan(False, "auto_select", (), 0.0, "insufficient_per_card_vram")
+
+
 def build_persistent_report_metadata(snap: ProbeSnapshot) -> PersistentReportMetadata:
     verified_fresh = (
         snap.status == "fresh"
@@ -113,15 +175,13 @@ def build_persistent_report_metadata(snap: ProbeSnapshot) -> PersistentReportMet
 
 
 def clamp_age_seconds(read_at_ts: float, devices_read_at_ts: float) -> float:
-    """Clamp negative durations caused by overlapping probes or wall-clock drift."""
     return round(max(0.0, float(read_at_ts) - float(devices_read_at_ts)), 3)
 
 
 def format_age_duration(age_s: Optional[float]) -> str:
     if age_s is None:
         return "unknown"
-    clamped = max(0.0, float(age_s))
-    return f"{clamped:.1f}s"
+    return f"{max(0.0, float(age_s)):.1f}s"
 
 
 def _utc_iso(ts: Optional[float] = None) -> str:
@@ -153,7 +213,6 @@ def _sanitize_compute_app_name(raw_name: str) -> tuple[str, bool]:
 
 
 def query_compute_apps(timeout_s: float = 2.0) -> Optional[tuple[ComputeApp, ...]]:
-    """Read-only nvidia-smi compute app query; returns basenames only (None if unavailable)."""
     try:
         out = subprocess.check_output(
             [
@@ -191,7 +250,6 @@ def analyze_compute_apps(
     expected_pattern: str = "",
     expected_pids: Optional[set[int]] = None,
 ) -> ComputeAppAnalysis:
-    """Distinguish confirmed unexpected processes from container PID-namespace [Not Found] masks."""
     if not apps:
         return ComputeAppAnalysis(unexpected_detected=False, unexpected_names=(), unattributed_detected=False)
     pid_set = expected_pids or set()
@@ -207,7 +265,6 @@ def analyze_compute_apps(
             unattributed = True
             continue
         name_l = basename.lower()
-        # Handle normal match, python interpreter match, and Linux 15-char comm truncation
         if pat and (
             pat in name_l
             or ("python" in pat and "python" in name_l)
@@ -234,7 +291,6 @@ def detect_unexpected_compute_apps(
 
 
 def run_nvidia_smi_probe(timeout_s: float) -> RawProbeResult:
-    """Read-only nvidia-smi probe (5 s default cap; bounded by parent budget)."""
     q = subprocess.check_output(
         [
             "nvidia-smi",
@@ -299,12 +355,7 @@ def run_nvidia_smi_probe(timeout_s: float) -> RawProbeResult:
 
 
 class ProbeCache:
-    """
-    In-memory static-vs-live GPU telemetry cache.
-    - Cold start stays unknown/unavailable (no disk persistence across restarts).
-    - Keeps static GPU identity across timeouts only (live fields nulled).
-    - Drops cache immediately on real errors (missing binary, non-zero exit, parse error, empty list).
-    """
+    """In-memory static-vs-live GPU cache (survives timeouts only; invalidated on real errors)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -424,7 +475,6 @@ DEFAULT_PROBE_CACHE = ProbeCache()
 
 
 def snapshot_to_legacy_dict(snap: ProbeSnapshot) -> dict:
-    """Adapter for CLI preflight/watch/doctor while exposing full trust metadata."""
     devs = snap.devices
     gpus = [d.name for d in devs]
     total_gb = round(sum(d.total_vram_mb for d in devs) / 1024.0, 1) if devs else 0.0
@@ -437,6 +487,7 @@ def snapshot_to_legacy_dict(snap: ProbeSnapshot) -> dict:
         "is_kept_fallback": snap.is_kept_fallback,
         "gpus": gpus,
         "total_vram_gb": total_gb,
+        "free_vram_mb_per_card": [d.live.free_vram_mb for d in devs],
         "cuda": snap.cuda_version,
         "driver_version": report_meta["driver_version"],
         "driver_verified": report_meta["driver_verified"],

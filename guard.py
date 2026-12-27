@@ -304,6 +304,14 @@ def compute_file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def _has_partial_upload_artifacts(root_dir: str) -> bool:
+    for _, _, files in os.walk(root_dir):
+        for f in files:
+            if f.endswith((".tmp", ".part", ".uploading", ".incomplete")):
+                return True
+    return False
+
+
 def verify_checkpoint_dir(
     ckpt_dir: str,
     r2_bucket: str = "",
@@ -314,8 +322,32 @@ def verify_checkpoint_dir(
         return True, "no_dir_specified"
     if not os.path.isdir(ckpt_dir):
         return False, "missing_checkpoint_dir"
+    if _has_partial_upload_artifacts(ckpt_dir):
+        return False, "partial_checkpoint_upload_detected"
 
-    manifest_path = os.path.join(ckpt_dir, "checkpoint_manifest.json")
+    target_dir = ckpt_dir
+    latest_path = os.path.join(ckpt_dir, "LATEST")
+    if os.path.isfile(latest_path):
+        try:
+            with open(latest_path, "r", encoding="utf-8") as lf:
+                pointer = lf.read().strip()
+        except Exception:
+            return False, "unreadable_latest_pointer"
+        if not pointer:
+            return False, "empty_latest_pointer"
+        pointed = os.path.join(ckpt_dir, pointer)
+        if not os.path.exists(pointed):
+            return False, "dangling_latest_pointer"
+        latest_mtime = os.path.getmtime(latest_path)
+        for entry in os.listdir(ckpt_dir):
+            full_entry = os.path.join(ckpt_dir, entry)
+            if entry.startswith("slot-") and os.path.isdir(full_entry) and entry != pointer:
+                if os.path.getmtime(full_entry) > latest_mtime + 1e-3:
+                    return False, "uncommitted_newer_slot_upload"
+        if os.path.isdir(pointed):
+            target_dir = pointed
+
+    manifest_path = os.path.join(target_dir, "checkpoint_manifest.json")
     manifest_data: Optional[dict] = None
     if os.path.isfile(manifest_path):
         try:
@@ -334,9 +366,9 @@ def verify_checkpoint_dir(
                 return False, "invalid_manifest_timestamp"
 
     valid_files = []
-    for root, _, files in os.walk(ckpt_dir):
+    for root, _, files in os.walk(target_dir):
         for f in files:
-            if f == "checkpoint_manifest.json":
+            if f in ("checkpoint_manifest.json", "LATEST"):
                 continue
             if f.endswith((".pt", ".pth", ".safetensors", ".bin", ".json")):
                 full = os.path.join(root, f)
@@ -393,21 +425,38 @@ def training_process_alive(pattern: str) -> bool:
     return subprocess.run(["pgrep", "-f", pattern], shell=False, capture_output=True, text=True, check=False).returncode == 0
 
 
-def stop_runpod_pod_safe(pod_id: str, dry_run: bool = False) -> str:
-    """Stops pod via runpodctl or GraphQL Bearer fallback (verifies JSON errors; never hits retired REST v1)."""
+def stop_runpod_pod_safe(pod_id: str, dry_run: bool = False, action: str = "stop") -> str:
+    """Stops/terminates pod via runpodctl -> RunPod REST API v2 (/v2/pods/{id}/action) -> GraphQL fallback."""
     if dry_run or not pod_id:
         return "dry_run" if dry_run else "no_pod_id"
+    act = "terminate" if action == "terminate" else "stop"
     if shutil.which("runpodctl"):
-        rc = subprocess.run(["runpodctl", "stop", "pod", pod_id], shell=False, check=False).returncode
-        if rc == 0:
+        cmd = ["runpodctl", "remove" if act == "terminate" else "stop", "pod", pod_id]
+        if subprocess.run(cmd, shell=False, check=False).returncode == 0:
             return "runpodctl"
     rp_key = os.getenv("RUNPOD_API_KEY", "").strip()
     if rp_key:
         try:
-            body = json.dumps({
-                "query": "mutation StopPod($input: PodStopInput!) { podStop(input: $input) { id desiredStatus } }",
-                "variables": {"input": {"podId": pod_id}},
-            }).encode("utf-8")
+            v2_req = urllib.request.Request(
+                f"https://api.runpod.io/v2/pods/{pod_id}/action",
+                data=json.dumps({"action": act}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {rp_key}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(v2_req, timeout=10) as v2_resp:
+                raw_v2 = v2_resp.read().decode("utf-8", errors="replace")
+                v2_payload = json.loads(raw_v2) if raw_v2 else {}
+                if 200 <= v2_resp.status < 300 and not (isinstance(v2_payload, dict) and v2_payload.get("errors")):
+                    return f"rest_v2_{act}"
+        except Exception:
+            pass
+        try:
+            mutation = (
+                "mutation TerminatePod($input: PodTerminateInput!) { podTerminate(input: $input) }"
+                if act == "terminate"
+                else "mutation StopPod($input: PodStopInput!) { podStop(input: $input) { id desiredStatus } }"
+            )
+            body = json.dumps({"query": mutation, "variables": {"input": {"podId": pod_id}}}).encode("utf-8")
             req = urllib.request.Request(
                 "https://api.runpod.io/graphql",
                 data=body,
@@ -416,7 +465,9 @@ def stop_runpod_pod_safe(pod_id: str, dry_run: bool = False) -> str:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 raw_txt = resp.read().decode("utf-8", errors="replace")
                 payload = json.loads(raw_txt) if raw_txt else {}
-                if 200 <= resp.status < 300 and not payload.get("errors") and (payload.get("data") or {}).get("podStop"):
+                data = payload.get("data") or {}
+                ok_key = "podTerminate" if act == "terminate" else "podStop"
+                if 200 <= resp.status < 300 and not payload.get("errors") and data.get(ok_key):
                     return "graphql_fallback"
                 return "stop_failed_graphql_error"
         except Exception:
@@ -464,6 +515,7 @@ def main():
     p.add_argument("--r2-bucket", default="")
     p.add_argument("--job-id", default="")
     p.add_argument("--max-manifest-age-s", type=float, default=1500.0)
+    p.add_argument("--terminate-on-stop", action="store_true")
     p.add_argument("--allow-stop", action="store_true")
     p.add_argument("--webhook", default="")
     p.add_argument("--dry-run", action="store_true")
@@ -534,7 +586,11 @@ def main():
         if decision in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
             actual_hrs = round((time.time() - start_ts) / 3600.0, 2)
             pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
-            stop_transport = stop_runpod_pod_safe(pod_id, dry_run=(not args.allow_stop or args.dry_run))
+            stop_transport = stop_runpod_pod_safe(
+                pod_id,
+                dry_run=(not args.allow_stop or args.dry_run),
+                action="terminate" if args.terminate_on_stop else "stop",
+            )
             receipt = {
                 "state": state.value,
                 "decision": decision.value,
@@ -544,6 +600,7 @@ def main():
                 "checkpoint": ckpt_info,
                 "actual_hours": actual_hrs,
                 "pod_stop_transport": stop_transport,
+                "stopped_volume_storage_note": "Stopped RunPod pods still incur volume storage (~$0.20/GB/month); use --terminate-on-stop if checkpoints are synced.",
                 "telemetry_meta": snap.to_report_metadata(),
                 "estimated_overnight_saved_usd": round(args.hourly_rate * 8.0, 2),
             }

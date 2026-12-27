@@ -23,6 +23,7 @@ from helioflock_guard.probe import (
     ProbeCache,
     analyze_compute_apps,
     format_age_duration,
+    plan_per_card_vram,
     query_compute_apps,
     run_nvidia_smi_probe,
     snapshot_to_legacy_dict,
@@ -40,6 +41,7 @@ class GuardState(str, Enum):
     HARDWARE_FAILURE = "hardware_failure"
     UNEXPECTED_GPU_PROCESS = "unexpected_gpu_process"
     BUDGET_CAP_EXCEEDED = "budget_cap_exceeded"
+    PER_CARD_VRAM_OVERBOOK = "per_card_vram_overbook"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     IDLE_COMPLETE = "idle_complete"
     NEEDS_HUMAN = "needs_human"
@@ -289,13 +291,45 @@ def _matching_pids(pattern: str) -> set[int]:
     return pids
 
 
+def _has_partial_upload_artifacts(root_dir: str) -> bool:
+    for r, _, fs in os.walk(root_dir):
+        for f in fs:
+            if f.endswith((".tmp", ".part", ".uploading", ".incomplete")):
+                return True
+    return False
+
+
 def _verify_ckpt(ckpt_dir: str, max_manifest_age_s: Optional[float] = None) -> tuple[bool, str]:
     if not ckpt_dir:
         return True, "no_dir"
     if not os.path.isdir(ckpt_dir):
         return False, "missing_dir"
+    if _has_partial_upload_artifacts(ckpt_dir):
+        return False, "partial_checkpoint_upload_detected"
 
-    manifest_path = os.path.join(ckpt_dir, "checkpoint_manifest.json")
+    target_dir = ckpt_dir
+    latest_path = os.path.join(ckpt_dir, "LATEST")
+    if os.path.isfile(latest_path):
+        try:
+            with open(latest_path, "r", encoding="utf-8") as lf:
+                pointer = lf.read().strip()
+        except Exception:
+            return False, "unreadable_latest_pointer"
+        if not pointer:
+            return False, "empty_latest_pointer"
+        pointed = os.path.join(ckpt_dir, pointer)
+        if not os.path.exists(pointed):
+            return False, "dangling_latest_pointer"
+        latest_mtime = os.path.getmtime(latest_path)
+        for entry in os.listdir(ckpt_dir):
+            full_entry = os.path.join(ckpt_dir, entry)
+            if entry.startswith("slot-") and os.path.isdir(full_entry) and entry != pointer:
+                if os.path.getmtime(full_entry) > latest_mtime + 1e-3:
+                    return False, "uncommitted_newer_slot_upload"
+        if os.path.isdir(pointed):
+            target_dir = pointed
+
+    manifest_path = os.path.join(target_dir, "checkpoint_manifest.json")
     manifest_data = None
     if os.path.isfile(manifest_path):
         try:
@@ -314,9 +348,9 @@ def _verify_ckpt(ckpt_dir: str, max_manifest_age_s: Optional[float] = None) -> t
                 return False, "invalid_manifest_timestamp"
 
     files = []
-    for r, _, fs in os.walk(ckpt_dir):
+    for r, _, fs in os.walk(target_dir):
         for f in fs:
-            if f == "checkpoint_manifest.json":
+            if f in ("checkpoint_manifest.json", "LATEST"):
                 continue
             if f.endswith((".pt", ".pth", ".safetensors", ".bin", ".json")):
                 p = os.path.join(r, f)
@@ -337,24 +371,44 @@ def _verify_ckpt(ckpt_dir: str, max_manifest_age_s: Optional[float] = None) -> t
     return True, f"{os.path.basename(files[0][1])} ({files[0][0]}B, sha256:{digest[:12]})"
 
 
-def _stop_pod_safe(pod_id: str, dry_run: bool = False) -> tuple[str, bool, Optional[str]]:
+def _stop_pod_safe(pod_id: str, dry_run: bool = False, action: str = "stop") -> tuple[str, bool, Optional[str]]:
     """
-    Stop RunPod pod via runpodctl or GraphQL Bearer fallback (never retired REST v1).
-    Verifies GraphQL JSON `errors` so Spot/interruptible failures never silently look successful.
-    Returns (transport, verified, error_note).
+    Stop/terminate RunPod pod via runpodctl -> REST API v2 (/v2/pods/{id}/action) -> GraphQL fallback.
+    Never calls retired RunPod REST API v1. Verifies JSON errors so failures never silently succeed.
     """
     if dry_run or not pod_id:
         return ("dry_run" if dry_run else "no_pod_id"), False, None
+    act = "terminate" if action == "terminate" else "stop"
     if shutil.which("runpodctl"):
-        if subprocess.run(["runpodctl", "stop", "pod", pod_id], shell=False, check=False).returncode == 0:
+        cmd = ["runpodctl", "remove" if act == "terminate" else "stop", "pod", pod_id]
+        if subprocess.run(cmd, shell=False, check=False).returncode == 0:
             return "runpodctl", True, None
     rp_key = os.getenv("RUNPOD_API_KEY", "").strip()
     if rp_key:
+        v2_err = ""
         try:
-            body = json.dumps({
-                "query": "mutation StopPod($input: PodStopInput!) { podStop(input: $input) { id desiredStatus } }",
-                "variables": {"input": {"podId": pod_id}},
-            }).encode("utf-8")
+            v2_req = urllib.request.Request(
+                f"https://api.runpod.io/v2/pods/{pod_id}/action",
+                data=json.dumps({"action": act}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {rp_key}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(v2_req, timeout=10) as v2_resp:
+                raw_v2 = v2_resp.read().decode("utf-8", errors="replace")
+                v2_payload = json.loads(raw_v2) if raw_v2 else {}
+                if 200 <= v2_resp.status < 300 and not (isinstance(v2_payload, dict) and v2_payload.get("errors")):
+                    return f"rest_v2_{act}", True, None
+                v2_err = str((v2_payload.get("errors") or [{}])[0].get("message", "v2_error"))
+        except Exception as v2_exc:  # noqa: BLE001
+            v2_err = str(v2_exc)
+
+        try:
+            mutation = (
+                "mutation TerminatePod($input: PodTerminateInput!) { podTerminate(input: $input) }"
+                if act == "terminate"
+                else "mutation StopPod($input: PodStopInput!) { podStop(input: $input) { id desiredStatus } }"
+            )
+            body = json.dumps({"query": mutation, "variables": {"input": {"podId": pod_id}}}).encode("utf-8")
             req = urllib.request.Request(
                 "https://api.runpod.io/graphql",
                 data=body,
@@ -363,12 +417,14 @@ def _stop_pod_safe(pod_id: str, dry_run: bool = False) -> tuple[str, bool, Optio
             with urllib.request.urlopen(req, timeout=10) as resp:
                 raw_txt = resp.read().decode("utf-8", errors="replace")
                 payload = json.loads(raw_txt) if raw_txt else {}
-                if 200 <= resp.status < 300 and not payload.get("errors") and (payload.get("data") or {}).get("podStop"):
+                data = payload.get("data") or {}
+                ok_key = "podTerminate" if act == "terminate" else "podStop"
+                if 200 <= resp.status < 300 and not payload.get("errors") and data.get(ok_key):
                     return "graphql_fallback", True, None
-                err_msg = (payload.get("errors") or [{}])[0].get("message", f"http_{resp.status}_no_podStop")
+                err_msg = (payload.get("errors") or [{}])[0].get("message", v2_err or f"http_{resp.status}_no_{ok_key}")
                 return "stop_failed_graphql_error", False, str(err_msg)[:160]
         except Exception as exc:  # noqa: BLE001
-            return "stop_failed", False, type(exc).__name__
+            return "stop_failed", False, f"{type(exc).__name__} ({v2_err[:80]})"
     return "no_stop_transport", False, "no_runpodctl_or_RUNPOD_API_KEY"
 
 
@@ -564,6 +620,7 @@ def run_doctor(
         "telemetry_meta": gpu_info["report_metadata"],
         "gpus": gpu_info["gpus"],
         "total_vram_gb": gpu_info["total_vram_gb"],
+        "free_vram_mb_per_card": gpu_info["free_vram_mb_per_card"],
         "cuda": gpu_info["cuda"],
         "compute_app_visibility": "pid_namespace_masked" if unattr else ("unavailable" if apps is None else "full"),
         "compute_apps_count": len(apps) if apps is not None else None,
@@ -614,6 +671,21 @@ def run_replay_harness(output_path: str = "") -> dict:
             "signals": asdict(sig),
         })
 
+    # 9th fixture: gpustack#7517 sum-only VRAM overbook (4x16 GiB worker, card 3 at 0 GiB free, 40 GiB model)
+    overbook_plan = plan_per_card_vram([16384, 16384, 16384, 0], required_vram_mb=40 * 1024.0, fixed_gpu_count=4)
+    overbook_passed = (not overbook_plan.ok) and (overbook_plan.reason == "insufficient_per_card_vram")
+    all_passed = all_passed and overbook_passed
+    results.append({
+        "scenario": "sum_only_vram_overbook",
+        "fixture_tag": "sum_only_vram_overbook",
+        "detected_state": "per_card_vram_overbook" if not overbook_plan.ok else "healthy_compute",
+        "decision": "needs_human" if not overbook_plan.ok else "keep_running",
+        "confidence_tier": "confirmed_cause",
+        "evidence_reason": overbook_plan.reason,
+        "passed": overbook_passed,
+        "signals": {"free_vram_mb_per_card": [16384, 16384, 16384, 0], "required_vram_mb": 40960, "fixed_gpu_count": 4},
+    })
+
     receipt = {
         "receipt_type": "HelioFlock Guard Synthetic Stall & Fixture Replay",
         "version": "0.5.0",
@@ -633,12 +705,13 @@ def main() -> int:
     p.add_argument("--server", default="https://helioflock.onrender.com")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pf = sub.add_parser("preflight", help="5-second zero-key GO/WARN/BLOCK preflight + timeout audit")
+    pf = sub.add_parser("preflight", help="5-second zero-key GO/WARN/BLOCK preflight + per-card VRAM & timeout audit")
     pf.add_argument("--model", default="32B", choices=["7B", "14B", "32B", "70B", "120B"])
     pf.add_argument("--task", default="qlora_4bit", choices=["qlora_4bit", "lora_bf16", "batch_inference", "full_finetune"])
     pf.add_argument("--cloud", default="hf", choices=["hf", "r2", "aws", "gcp", "azure", "runpod"])
     pf.add_argument("--dataset-gb", type=float, default=25.0)
     pf.add_argument("--hours", type=float, default=20.0)
+    pf.add_argument("--gpu-count", type=int, default=0, help="Fixed world_size (0 = auto-select dropping tightest card)")
     pf.add_argument("--region", default="ALL", choices=["ALL", "EU", "NA", "APAC"])
     pf.add_argument("--nccl-timeout-s", type=int, default=int(os.getenv("TORCH_NCCL_TIMEOUT", "300")))
     pf.add_argument("--rpc-timeout-s", type=int, default=290)
@@ -670,10 +743,11 @@ def main() -> int:
     wt.add_argument("--poll-interval-s", type=int, default=30)
     wt.add_argument("--timeline-jsonl", default="", help="Optional local JSONL path for zero-secret pilot timeline history")
     wt.add_argument("--output", default="", help="Optional path to save receipt.json")
+    wt.add_argument("--terminate-on-stop", action="store_true", help="Terminate instead of stop (avoids ~$0.20/GB/mo stopped RunPod volume charges)")
     wt.add_argument("--allow-stop", action="store_true")
     wt.add_argument("--dry-run", action="store_true")
 
-    rp = sub.add_parser("replay", help="Run deterministic synthetic stall, NCCL #2506 & fixture replay harness")
+    rp = sub.add_parser("replay", help="Run deterministic synthetic stall, NCCL #2506, gpustack#7517 & fixture replay harness")
     rp.add_argument("--output", default="", help="Optional path to save replay receipt JSON")
 
     args = p.parse_args()
@@ -705,15 +779,22 @@ def main() -> int:
         timeout_warn = _audit_timeout_hierarchy(args.nccl_timeout_s, args.rpc_timeout_s, args.kill_grace_s)
         if timeout_warn and verdict == "GO":
             verdict = "WARN (WATCHDOG SHADOWING)"
+        vram_plan = None
         if local["found"]:
-            if local["total_vram_gb"] < d["vram_needed_gb"]:
-                verdict = "BLOCK (FAIL_CLOSED: LOCAL VRAM TOO SMALL)"
+            vram_plan = plan_per_card_vram(
+                local["free_vram_mb_per_card"],
+                required_vram_mb=d["vram_needed_gb"] * 1024.0,
+                fixed_gpu_count=args.gpu_count if args.gpu_count > 0 else None,
+            )
+            if not vram_plan.ok:
+                verdict = f"BLOCK ({vram_plan.reason.upper()})"
             elif local["cuda"] is not None and any("5090" in g or "B200" in g or "PRO 6000" in g for g in local["gpus"]) and 0 < local["cuda"] < 12.8:
                 verdict = "BLOCK (BLACKWELL NEEDS CUDA >= 12.8)"
         top = d["top_picks"][0]
         summary = {
             "verdict": verdict,
             "vram_needed_gb": d["vram_needed_gb"],
+            "per_card_vram_plan": asdict(vram_plan) if vram_plan else None,
             "top_pick": top,
             "timeout_warning": timeout_warn,
             "local_gpu": local,
@@ -774,7 +855,12 @@ def main() -> int:
         if dec in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
             elapsed_mins = round((time.time() - start_ts) / 60.0, 1)
             pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
-            stop_transport, stop_verified, stop_err = _stop_pod_safe(pod_id, dry_run=(not args.allow_stop or args.dry_run))
+            pod_action = "terminate" if args.terminate_on_stop else "stop"
+            stop_transport, stop_verified, stop_err = _stop_pod_safe(
+                pod_id,
+                dry_run=(not args.allow_stop or args.dry_run),
+                action=pod_action,
+            )
             stop_reason = _stop_reason_for_state(st)
             receipt = {
                 "receipt_type": "HelioFlock IdleGuard Run Receipt",
@@ -791,9 +877,10 @@ def main() -> int:
                 "pod_stop_transport": stop_transport,
                 "pod_stop_verified": stop_verified,
                 "pod_stop_error": stop_err,
+                "stopped_volume_storage_note": "Stopped RunPod pods still incur volume storage (~$0.20/GB/month); use --terminate-on-stop if checkpoints are synced to R2/S3.",
                 "elapsed_minutes": elapsed_mins,
                 "estimated_run_cost_usd": info["estimated_run_cost_usd"],
-                "cost_estimate_note": "Local estimate (elapsed_hours * hourly_rate); verify final provider invoice for spot/interruptible rate changes.",
+                "cost_estimate_note": "Local estimate (elapsed_hours * hourly_rate); verify final provider invoice for actual charges.",
                 "unexpected_process_names": list(info["unexpected_process_names"]),
                 "telemetry_meta": loc["report_metadata"],
                 "stall_events": stall_events[-10:],
