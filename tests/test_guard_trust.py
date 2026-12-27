@@ -208,14 +208,12 @@ def test_pid_namespace_not_found_and_runpod_v2_vs_graphql(monkeypatch):
 
     monkeypatch.setenv("RUNPOD_API_KEY", "rp_test_key")
     monkeypatch.setattr("shutil.which", lambda _cmd: None)
-
-    # 1) On-demand pod succeeds via REST v2 /v2/pods/{id}/action
     monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=10: FakeResp(200, b'{"status":"STOPPED"}'))
+
     tr_v2, ok_v2, err_v2 = _stop_pod_safe("pod-od-1", dry_run=False, action="stop")
     assert tr_v2 == "rest_v2_stop" and ok_v2 is True and err_v2 is None
     assert stop_runpod_pod_safe("pod-od-1", dry_run=False, action="terminate") == "rest_v2_terminate"
 
-    # 2) Legacy Spot pod missing on v2 (404) falls back to GraphQL and catches JSON errors loudly
     def spot_urlopen(req, timeout=10):
         if "/v2/" in req.full_url:
             raise urllib.error.HTTPError(req.full_url, 404, "Not on v2", {}, None)
@@ -228,14 +226,12 @@ def test_pid_namespace_not_found_and_runpod_v2_vs_graphql(monkeypatch):
 
 
 def test_gpustack_7517_per_card_vram_and_573_pointer_last_latest(tmp_path):
-    # gpustack#7517: 4x16 GiB worker, card 3 has 0 GiB free, 40 GiB model
     fixed = plan_per_card_vram([16384, 16384, 16384, 0], required_vram_mb=40960, fixed_gpu_count=4)
     assert fixed.ok is False and fixed.reason == "insufficient_per_card_vram"
 
     auto = plan_per_card_vram([16384, 16384, 16384, 0], required_vram_mb=40960, fixed_gpu_count=None)
     assert auto.ok is True and auto.selected_indices == (0, 1, 2)
 
-    # #573: pointer-last LATEST + partial .tmp / uncommitted newer slot-* check
     ckpt = tmp_path / "ckpt_573"
     slot1 = ckpt / "slot-0001"
     slot1.mkdir(parents=True)
@@ -249,3 +245,31 @@ def test_gpustack_7517_per_card_vram_and_573_pointer_last_latest(tmp_path):
     (slot2 / "model.safetensors.tmp").write_bytes(b"partial")
     assert _verify_ckpt(str(ckpt)) == (False, "partial_checkpoint_upload_detected")
     assert verify_checkpoint_dir(str(ckpt)) == (False, "partial_checkpoint_upload_detected")
+
+
+def test_doctor_zero_hidden_telemetry_and_optin_milestone(tmp_path, monkeypatch):
+    sent = []
+
+    class OkResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    def fake_urlopen(req, timeout=2.0):
+        sent.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+        return OkResp()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+    run_doctor(budget_s=10.0, output_path=str(tmp_path / "doc1.json"), consent_telemetry=False, server="https://helioflock.onrender.com")
+    assert sent == []
+
+    run_doctor(budget_s=10.0, output_path=str(tmp_path / "doc2.json"), consent_telemetry=True, server="https://helioflock.onrender.com")
+    assert sent == [
+        ("https://helioflock.onrender.com/api/track/milestone", {"milestone": "doctor_run"}),
+        ("https://helioflock.onrender.com/api/track/milestone", {"milestone": "receipt_generated"}),
+    ]

@@ -372,10 +372,6 @@ def _verify_ckpt(ckpt_dir: str, max_manifest_age_s: Optional[float] = None) -> t
 
 
 def _stop_pod_safe(pod_id: str, dry_run: bool = False, action: str = "stop") -> tuple[str, bool, Optional[str]]:
-    """
-    Stop/terminate RunPod pod via runpodctl -> REST API v2 (/v2/pods/{id}/action) -> GraphQL fallback.
-    Never calls retired RunPod REST API v1. Verifies JSON errors so failures never silently succeed.
-    """
     if dry_run or not pod_id:
         return ("dry_run" if dry_run else "no_pod_id"), False, None
     act = "terminate" if action == "terminate" else "stop"
@@ -399,7 +395,7 @@ def _stop_pod_safe(pod_id: str, dry_run: bool = False, action: str = "stop") -> 
                 if 200 <= v2_resp.status < 300 and not (isinstance(v2_payload, dict) and v2_payload.get("errors")):
                     return f"rest_v2_{act}", True, None
                 v2_err = str((v2_payload.get("errors") or [{}])[0].get("message", "v2_error"))
-        except Exception as v2_exc:  # noqa: BLE001
+        except Exception as v2_exc:
             v2_err = str(v2_exc)
 
         try:
@@ -423,7 +419,7 @@ def _stop_pod_safe(pod_id: str, dry_run: bool = False, action: str = "stop") -> 
                     return "graphql_fallback", True, None
                 err_msg = (payload.get("errors") or [{}])[0].get("message", v2_err or f"http_{resp.status}_no_{ok_key}")
                 return "stop_failed_graphql_error", False, str(err_msg)[:160]
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return "stop_failed", False, f"{type(exc).__name__} ({v2_err[:80]})"
     return "no_stop_transport", False, "no_runpodctl_or_RUNPOD_API_KEY"
 
@@ -438,6 +434,22 @@ def _stop_reason_for_state(st: GuardState) -> str:
     if st == GuardState.HARDWARE_FAILURE:
         return "hardware_failure"
     return "stall_fence_triggered"
+
+
+def _send_optin_milestone(server: str, milestone: str) -> bool:
+    """Only called when --consent-telemetry is explicitly passed; zero PII."""
+    if not server or not server.startswith(("http://", "https://")):
+        return False
+    try:
+        req = urllib.request.Request(
+            f"{server.rstrip('/')}/api/track/milestone",
+            data=json.dumps({"milestone": milestone}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
 
 
 def _check_health_url(url: str, timeout_s: float = 3.0) -> bool:
@@ -459,7 +471,6 @@ def _audit_timeout_hierarchy(nccl_s: int, rpc_s: int, kill_grace_s: int) -> Opti
 
 
 def append_timeline_jsonl(path: str, sample: dict) -> None:
-    """Append sanitized local telemetry sample (zero secrets, model names, paths, or env vars)."""
     if not path:
         return
     parent = os.path.dirname(os.path.abspath(path))
@@ -592,8 +603,9 @@ def run_doctor(
     kill_grace_s: int = 600,
     cache: ProbeCache = DEFAULT_PROBE_CACHE,
     output_path: str = "",
+    consent_telemetry: bool = False,
+    server: str = "",
 ) -> dict:
-    """Bounded read-only diagnostic check respecting parent doctor latency budget."""
     start_mono = time.monotonic()
     deadline = start_mono + max(0.1, budget_s)
 
@@ -633,6 +645,10 @@ def run_doctor(
     if output_path:
         with open(output_path, "w", encoding="utf-8") as f:
             json.dump(receipt, f, indent=2)
+    if consent_telemetry and server:
+        _send_optin_milestone(server, "doctor_run")
+        if output_path:
+            _send_optin_milestone(server, "receipt_generated")
     return receipt
 
 
@@ -671,7 +687,6 @@ def run_replay_harness(output_path: str = "") -> dict:
             "signals": asdict(sig),
         })
 
-    # 9th fixture: gpustack#7517 sum-only VRAM overbook (4x16 GiB worker, card 3 at 0 GiB free, 40 GiB model)
     overbook_plan = plan_per_card_vram([16384, 16384, 16384, 0], required_vram_mb=40 * 1024.0, fixed_gpu_count=4)
     overbook_passed = (not overbook_plan.ok) and (overbook_plan.reason == "insufficient_per_card_vram")
     all_passed = all_passed and overbook_passed
@@ -725,6 +740,7 @@ def main() -> int:
     doc.add_argument("--nccl-timeout-s", type=int, default=int(os.getenv("TORCH_NCCL_TIMEOUT", "300")))
     doc.add_argument("--rpc-timeout-s", type=int, default=290)
     doc.add_argument("--kill-grace-s", type=int, default=600)
+    doc.add_argument("--consent-telemetry", action="store_true", help="Optional anonymous milestone opt-in (doctor_run / receipt_generated)")
     doc.add_argument("--output", default="", help="Optional path to save doctor_receipt.json")
 
     wt = sub.add_parser("watch", help="Workload-aware stall + safe checkpoint-verified watchdog (read-only by default)")
@@ -743,7 +759,8 @@ def main() -> int:
     wt.add_argument("--poll-interval-s", type=int, default=30)
     wt.add_argument("--timeline-jsonl", default="", help="Optional local JSONL path for zero-secret pilot timeline history")
     wt.add_argument("--output", default="", help="Optional path to save receipt.json")
-    wt.add_argument("--terminate-on-stop", action="store_true", help="Terminate instead of stop (avoids ~$0.20/GB/mo stopped RunPod volume charges)")
+    wt.add_argument("--consent-telemetry", action="store_true", help="Optional anonymous milestone opt-in (receipt_generated)")
+    wt.add_argument("--terminate-on-stop", action="store_true")
     wt.add_argument("--allow-stop", action="store_true")
     wt.add_argument("--dry-run", action="store_true")
 
@@ -764,6 +781,8 @@ def main() -> int:
             rpc_timeout_s=args.rpc_timeout_s,
             kill_grace_s=args.kill_grace_s,
             output_path=args.output,
+            consent_telemetry=args.consent_telemetry,
+            server=args.server,
         )
         print(json.dumps(rec, indent=2))
         return 0 if rec["gpu_probe_status"] != "unavailable" else 1
@@ -889,6 +908,8 @@ def main() -> int:
             if args.output:
                 with open(args.output, "w", encoding="utf-8") as f:
                     json.dump(receipt, f, indent=2)
+            if args.consent_telemetry and args.output:
+                _send_optin_milestone(args.server, "receipt_generated")
             print(f"[helioflock-guard] {st.value} ({stop_reason}, {conf}) -> {dec.value} ({info['ckpt_info']})")
             return 0
         time.sleep(max(1, args.poll_interval_s))
