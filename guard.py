@@ -8,7 +8,9 @@ from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -55,6 +57,8 @@ class GuardSignals:
     peer_heartbeat_ok: bool = True
     stall_seconds: int = 0
     stale_metrics: bool = False
+    io_grace_elapsed_s: int = 0
+    max_io_grace_s: int = 1800
 
 
 @dataclass(frozen=True)
@@ -83,6 +87,65 @@ class TelemetrySnapshot:
             "read_at": self.read_at,
             "evidence_reason": self.evidence_reason,
         }
+
+
+class MonotonicCounterTracker:
+    """Computes strictly positive deltas across scrapes; resets/stalls return 0.0."""
+
+    def __init__(self) -> None:
+        self._last_value: Optional[float] = None
+
+    def update(self, value: Optional[float]) -> float:
+        if value is None or math.isnan(value) or math.isinf(value):
+            return 0.0
+        if self._last_value is None:
+            self._last_value = value
+            return 0.0
+        if value <= self._last_value:
+            # Handle process/counter restart cleanly without falsely inflating delta
+            self._last_value = value
+            return 0.0
+        delta = value - self._last_value
+        self._last_value = value
+        return delta
+
+
+def parse_prometheus_counter(metrics_text: str, metric_name: str) -> Optional[float]:
+    """Extracts and sums a specific Prometheus counter series without retaining raw labels/logs."""
+    if not metrics_text or not metric_name:
+        return None
+    pattern = re.compile(
+        rf"^{re.escape(metric_name)}(?:\{{[^}}]*\}})?\s+([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+    )
+    total = 0.0
+    matched = False
+    for raw_line in metrics_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = pattern.match(line)
+        if m:
+            try:
+                val = float(m.group(1))
+                if not (math.isnan(val) or math.isinf(val)):
+                    total += val
+                    matched = True
+            except ValueError:
+                continue
+    return total if matched else None
+
+
+def scrape_prometheus_counter(metrics_url: str, counter_name: str, timeout_s: float = 2.0) -> Optional[float]:
+    if not metrics_url or not counter_name or not metrics_url.startswith(("http://", "https://")):
+        return None
+    try:
+        with urllib.request.urlopen(metrics_url, timeout=timeout_s) as resp:
+            if not (200 <= resp.status < 300):
+                return None
+            body = resp.read().decode("utf-8", errors="replace")
+        return parse_prometheus_counter(body, counter_name)
+    except Exception:
+        return None
 
 
 class TelemetryCache:
@@ -266,6 +329,8 @@ def classify_with_confidence(
         return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.KEEP_RUNNING, "probable_cause"
 
     if sig.compute_delta <= 0 and sig.io_delta_bytes > 0:
+        if sig.max_io_grace_s > 0 and sig.io_grace_elapsed_s >= sig.max_io_grace_s:
+            return GuardState.IO_BOUND_SLOW, GuardDecision.NEEDS_HUMAN, "probable_cause"
         return GuardState.IO_BOUND_SLOW, GuardDecision.KEEP_RUNNING, "confirmed_cause"
 
     if sig.process_alive or sig.checkpoint_in_progress:
@@ -294,6 +359,24 @@ def classify_stall_and_decide(
 def decide_guard_action(signals: GuardSignals, idle_grace_seconds: int, auto_stop_enabled: bool) -> GuardDecision:
     _, decision = classify_stall_and_decide(signals, idle_grace_seconds, auto_stop_enabled)
     return decision
+
+
+def resolve_teardown_status(
+    *,
+    read_only: bool,
+    decision: GuardDecision,
+    stop_transport: str,
+    ckpt_ok: bool = True,
+    drain_ok: bool = True,
+) -> str:
+    """Separates trigger_reason from teardown outcome (#1387 drain failure visibility)."""
+    if read_only:
+        return "read_only_no_action"
+    if not ckpt_ok or not drain_ok or decision == GuardDecision.NEEDS_HUMAN:
+        return "drain_failed"
+    if stop_transport.startswith(("stop_failed", "no_stop_transport")):
+        return "drain_failed"
+    return "clean"
 
 
 def compute_file_sha256(path: str) -> str:
@@ -515,6 +598,9 @@ def main():
     p.add_argument("--r2-bucket", default="")
     p.add_argument("--job-id", default="")
     p.add_argument("--max-manifest-age-s", type=float, default=1500.0)
+    p.add_argument("--metrics-url", default="", help="Optional Prometheus /metrics URL for monotonic engine counter polling")
+    p.add_argument("--metrics-counter", default="flare_engram_disk_reads_total", help="Prometheus counter name to monitor")
+    p.add_argument("--max-io-grace-s", type=int, default=1800, help="Hard ceiling (s) for continuous IO_BOUND_SLOW grace")
     p.add_argument("--terminate-on-stop", action="store_true")
     p.add_argument("--allow-stop", action="store_true")
     p.add_argument("--webhook", default="")
@@ -540,7 +626,8 @@ def main():
     signal.signal(signal.SIGTERM, _on_sigterm)
 
     api_key = (args.api_key or os.getenv("HELIOFLOCK_API_KEY", "")).strip()
-    start_ts, idle_seconds, stall_seconds = time.time(), 0, 0
+    start_ts, idle_seconds, stall_seconds, io_grace_elapsed_s = time.time(), 0, 0, 0
+    counter_tracker = MonotonicCounterTracker()
     print(f"[IdleGuard V4.5] Watching GPU (<{args.threshold}% for {args.idle_mins}m, auto_stop={args.allow_stop})", flush=True)
 
     while True:
@@ -558,19 +645,35 @@ def main():
             max_manifest_age_s=args.max_manifest_age_s if sigterm_received else None,
         )
 
-        idle_seconds = (idle_seconds + 30) if (not stale and 0.0 <= util < args.threshold and not alive) else 0
+        io_delta = 0.0
+        if args.metrics_url:
+            scraped = scrape_prometheus_counter(args.metrics_url, args.metrics_counter)
+            io_delta = counter_tracker.update(scraped)
+
+        compute_delta = 1.0 if alive else 0.0
+        io_grace_elapsed_s = (io_grace_elapsed_s + 30) if (compute_delta <= 0 and io_delta > 0) else 0
+        idle_seconds = (idle_seconds + 30) if (not stale and 0.0 <= util < args.threshold and not alive and io_delta <= 0) else 0
         stall_seconds = (stall_seconds + 30) if (not stale and util >= 90.0 and args.active_power_w > 0 and pwr <= 0.48 * args.active_power_w) else 0
 
         state, decision, conf = classify_with_confidence(
-            GuardSignals(util, alive, ckpt_busy, done, idle_seconds, ckpt_ok, pwr, args.active_power_w, 1.0 if alive else 0.0, 0.0, True, True, stall_seconds, stale_metrics=stale),
+            GuardSignals(
+                util, alive, ckpt_busy, done, idle_seconds, ckpt_ok, pwr, args.active_power_w,
+                compute_delta, io_delta, True, True, stall_seconds, stale_metrics=stale,
+                io_grace_elapsed_s=io_grace_elapsed_s, max_io_grace_s=args.max_io_grace_s,
+            ),
             args.idle_mins * 60, args.allow_stop,
         )
-        print(f"[IdleGuard V4.5] state={state.value} conf={conf} util={util}% pwr={pwr}W stale={stale} sigterm={sigterm_received} ckpt={ckpt_info} -> {decision.value}", flush=True)
+        print(f"[IdleGuard V4.5] state={state.value} conf={conf} util={util}% pwr={pwr}W io_delta={io_delta} io_grace={io_grace_elapsed_s}s stale={stale} sigterm={sigterm_received} ckpt={ckpt_info} -> {decision.value}", flush=True)
+
+        read_only = (not args.allow_stop) or args.dry_run
 
         if sigterm_received and not ckpt_ok:
+            teardown_status = resolve_teardown_status(read_only=read_only, decision=GuardDecision.NEEDS_HUMAN, stop_transport="none", ckpt_ok=False)
             receipt = {
                 "state": GuardState.NEEDS_HUMAN.value,
                 "decision": GuardDecision.NEEDS_HUMAN.value,
+                "trigger_reason": "sigterm_unverified_manifest",
+                "teardown_status": teardown_status,
                 "confidence_tier": "insufficient_evidence",
                 "sigterm_received": True,
                 "sigterm_checkpoint_manifest_verified": False,
@@ -583,17 +686,39 @@ def main():
             send_webhook(args.webhook, f"[HelioFlock IdleGuard] SIGTERM caught without verified R2/local manifest ({ckpt_info}) -> NEEDS_HUMAN.")
             break
 
+        if state == GuardState.IO_BOUND_SLOW and decision == GuardDecision.NEEDS_HUMAN:
+            teardown_status = resolve_teardown_status(read_only=read_only, decision=decision, stop_transport="none", ckpt_ok=ckpt_ok)
+            receipt = {
+                "state": state.value,
+                "decision": decision.value,
+                "trigger_reason": "io_grace_ceiling_reached",
+                "teardown_status": teardown_status,
+                "confidence_tier": conf,
+                "io_grace_elapsed_s": io_grace_elapsed_s,
+                "max_io_grace_s": args.max_io_grace_s,
+                "checkpoint": ckpt_info,
+                "telemetry_meta": snap.to_report_metadata(),
+            }
+            if args.output:
+                with open(args.output, "w", encoding="utf-8") as f:
+                    json.dump(receipt, f, indent=2)
+            send_webhook(args.webhook, f"[HelioFlock IdleGuard] IO_BOUND_SLOW exceeded max_io_grace_s={args.max_io_grace_s}s -> NEEDS_HUMAN.")
+            break
+
         if decision in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
             actual_hrs = round((time.time() - start_ts) / 3600.0, 2)
             pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
             stop_transport = stop_runpod_pod_safe(
                 pod_id,
-                dry_run=(not args.allow_stop or args.dry_run),
+                dry_run=read_only,
                 action="terminate" if args.terminate_on_stop else "stop",
             )
+            teardown_status = resolve_teardown_status(read_only=read_only, decision=decision, stop_transport=stop_transport, ckpt_ok=ckpt_ok)
             receipt = {
                 "state": state.value,
                 "decision": decision.value,
+                "trigger_reason": state.value,
+                "teardown_status": teardown_status,
                 "confidence_tier": conf,
                 "sigterm_received": sigterm_received,
                 "sigterm_checkpoint_manifest_verified": ckpt_ok,
@@ -610,7 +735,7 @@ def main():
             if args.consent_telemetry and api_key:
                 crash = "other" if state == GuardState.SPIN_WAIT_SUSPECTED else "none"
                 report_consented_outcome(args.server, api_key, args.model_size, args.task_type, args.gpu_name, args.predicted_hours, actual_hrs, args.hourly_rate, args.boot_seconds, crash)
-            send_webhook(args.webhook, f"[HelioFlock IdleGuard] {state.value} ({conf}, {ckpt_info}). Action={decision.value}.")
+            send_webhook(args.webhook, f"[HelioFlock IdleGuard] {state.value} ({conf}, teardown={teardown_status}). Action={decision.value}.")
             break
         elif decision == GuardDecision.NEEDS_HUMAN and idle_seconds == 30:
             send_webhook(args.webhook, f"[HelioFlock IdleGuard] Idle check -> NEEDS_HUMAN ({ckpt_info}, done={done}).")

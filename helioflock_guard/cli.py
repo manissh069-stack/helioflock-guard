@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -86,6 +87,65 @@ class MultiAxisSignals:
     unattributed_gpu_process: bool = False
     estimated_run_cost_usd: float = 0.0
     max_run_cost_usd: float = 0.0
+    io_grace_elapsed_s: int = 0
+    max_io_grace_s: int = 1800
+
+
+class MonotonicCounterTracker:
+    """Computes strictly positive deltas across scrapes; resets/stalls return 0.0."""
+
+    def __init__(self) -> None:
+        self._last_value: Optional[float] = None
+
+    def update(self, value: Optional[float]) -> float:
+        if value is None or math.isnan(value) or math.isinf(value):
+            return 0.0
+        if self._last_value is None:
+            self._last_value = value
+            return 0.0
+        if value <= self._last_value:
+            self._last_value = value
+            return 0.0
+        delta = value - self._last_value
+        self._last_value = value
+        return delta
+
+
+def parse_prometheus_counter(metrics_text: str, metric_name: str) -> Optional[float]:
+    if not metrics_text or not metric_name:
+        return None
+    pattern = re.compile(
+        rf"^{re.escape(metric_name)}(?:\{{[^}}]*\}})?\s+([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+    )
+    total = 0.0
+    matched = False
+    for raw_line in metrics_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = pattern.match(line)
+        if m:
+            try:
+                val = float(m.group(1))
+                if not (math.isnan(val) or math.isinf(val)):
+                    total += val
+                    matched = True
+            except ValueError:
+                continue
+    return total if matched else None
+
+
+def scrape_prometheus_counter(metrics_url: str, counter_name: str, timeout_s: float = 2.0) -> Optional[float]:
+    if not metrics_url or not counter_name or not metrics_url.startswith(("http://", "https://")):
+        return None
+    try:
+        with urllib.request.urlopen(metrics_url, timeout=timeout_s) as resp:
+            if not (200 <= resp.status < 300):
+                return None
+            body = resp.read().decode("utf-8", errors="replace")
+        return parse_prometheus_counter(body, counter_name)
+    except Exception:
+        return None
 
 
 def classify_with_evidence(
@@ -137,12 +197,26 @@ def classify_with_evidence(
         )
 
     if sig.stale_metrics or sig.gpu_util_pct is None or sig.power_draw_w is None:
-        if sig.compute_delta <= 0:
+        if sig.compute_delta <= 0 and sig.io_delta_bytes <= 0:
             return (
                 GuardState.INSUFFICIENT_EVIDENCE,
                 GuardDecision.NEEDS_HUMAN,
                 "insufficient_evidence",
                 "no_progress_with_stale_or_missing_live_telemetry",
+            )
+        if sig.compute_delta <= 0 and sig.io_delta_bytes > 0:
+            if sig.max_io_grace_s > 0 and sig.io_grace_elapsed_s >= sig.max_io_grace_s:
+                return (
+                    GuardState.IO_BOUND_SLOW,
+                    GuardDecision.NEEDS_HUMAN,
+                    "probable_cause",
+                    "io_grace_ceiling_reached",
+                )
+            return (
+                GuardState.IO_BOUND_SLOW,
+                GuardDecision.KEEP_RUNNING,
+                "confirmed_cause",
+                "io_progress_active_despite_stale_gpu_metrics",
             )
         return (
             GuardState.HEALTHY_COMPUTE,
@@ -222,6 +296,13 @@ def classify_with_evidence(
         )
 
     if sig.compute_delta <= 0 and sig.io_delta_bytes > 0:
+        if sig.max_io_grace_s > 0 and sig.io_grace_elapsed_s >= sig.max_io_grace_s:
+            return (
+                GuardState.IO_BOUND_SLOW,
+                GuardDecision.NEEDS_HUMAN,
+                "probable_cause",
+                "io_grace_ceiling_reached",
+            )
         return (
             GuardState.IO_BOUND_SLOW,
             GuardDecision.KEEP_RUNNING,
@@ -262,6 +343,22 @@ def classify_and_decide(
 ) -> tuple[GuardState, GuardDecision]:
     st, dec, _, _ = classify_with_evidence(sig, idle_grace_s, stall_snapshot_s, stall_fence_s, auto_stop)
     return st, dec
+
+
+def resolve_teardown_status(
+    *,
+    read_only: bool,
+    decision: GuardDecision,
+    stop_verified: bool,
+    ckpt_ok: bool = True,
+    drain_ok: bool = True,
+) -> str:
+    """Separates trigger_reason from teardown outcome (#1387 drain failure visibility)."""
+    if read_only:
+        return "read_only_no_action"
+    if not ckpt_ok or not drain_ok or not stop_verified or decision == GuardDecision.NEEDS_HUMAN:
+        return "drain_failed"
+    return "clean"
 
 
 def _local_gpu(
@@ -433,11 +530,12 @@ def _stop_reason_for_state(st: GuardState) -> str:
         return "idle_complete_verified"
     if st == GuardState.HARDWARE_FAILURE:
         return "hardware_failure"
+    if st == GuardState.IO_BOUND_SLOW:
+        return "io_grace_ceiling_reached"
     return "stall_fence_triggered"
 
 
 def _send_optin_milestone(server: str, milestone: str) -> bool:
-    """Only called when --consent-telemetry is explicitly passed; zero PII."""
     if not server or not server.startswith(("http://", "https://")):
         return False
     try:
@@ -494,12 +592,18 @@ def run_watch_step(
     allow_stop: bool = False,
     idle_s: int = 0,
     stall_s: int = 0,
+    io_grace_elapsed_s: int = 0,
+    max_io_grace_s: int = 1800,
     poll_interval_s: int = 30,
     elapsed_s: float = 0.0,
     hourly_rate: float = 1.09,
     max_run_cost_usd: float = 0.0,
     expected_process_only: bool = False,
     compute_apps_override: Optional[tuple] = None,
+    metrics_url: str = "",
+    metrics_counter: str = "flare_engram_disk_reads_total",
+    counter_tracker: Optional[MonotonicCounterTracker] = None,
+    metrics_value_override: Optional[float] = None,
     cache: ProbeCache = DEFAULT_PROBE_CACHE,
     timeline_jsonl: str = "",
 ) -> tuple[GuardState, GuardDecision, str, str, int, int, dict]:
@@ -511,6 +615,11 @@ def run_watch_step(
     done = os.path.exists(done_flag) if done_flag else True
     ckpt_ok, ckpt_info = _verify_ckpt(checkpoint_dir)
     health_ok = _check_health_url(health_url)
+
+    io_delta = 0.0
+    if counter_tracker is not None and (metrics_value_override is not None or metrics_url):
+        val = metrics_value_override if metrics_value_override is not None else scrape_prometheus_counter(metrics_url, metrics_counter)
+        io_delta = counter_tracker.update(val)
 
     apps = compute_apps_override if compute_apps_override is not None else (
         query_compute_apps(timeout_s=2.0) if expected_process_only else None
@@ -526,7 +635,9 @@ def run_watch_step(
     )
     est_cost_usd = round((max(0.0, elapsed_s) / 3600.0) * max(0.0, hourly_rate), 4)
 
-    next_idle_s = (idle_s + poll_interval_s) if (util is not None and 0.0 <= util < threshold and not alive) else 0
+    compute_delta = 1.0 if alive else 0.0
+    next_io_grace_s = (io_grace_elapsed_s + poll_interval_s) if (compute_delta <= 0 and io_delta > 0) else 0
+    next_idle_s = (idle_s + poll_interval_s) if (util is not None and 0.0 <= util < threshold and not alive and io_delta <= 0) else 0
     if util is not None and pwr is not None and util >= 90.0 and active_power_w > 0 and pwr <= 0.48 * active_power_w:
         next_stall_s = stall_s + poll_interval_s
     else:
@@ -537,8 +648,8 @@ def run_watch_step(
             util,
             pwr,
             active_power_w,
-            1.0 if alive else 0.0,
-            0.0,
+            compute_delta,
+            io_delta,
             health_ok,
             True,
             alive,
@@ -553,6 +664,8 @@ def run_watch_step(
             unattributed_gpu_process=analysis.unattributed_detected,
             estimated_run_cost_usd=est_cost_usd,
             max_run_cost_usd=max_run_cost_usd,
+            io_grace_elapsed_s=next_io_grace_s,
+            max_io_grace_s=max_io_grace_s,
         ),
         idle_grace_s=idle_mins * 60,
         auto_stop=allow_stop,
@@ -570,6 +683,8 @@ def run_watch_step(
                 "gpu_util_pct": util,
                 "power_w": pwr,
                 "process_alive": alive,
+                "io_counter_delta": io_delta,
+                "io_grace_elapsed_s": next_io_grace_s,
                 "compute_app_visibility": visibility,
                 "unexpected_gpu_process": analysis.unexpected_detected,
                 "estimated_run_cost_usd": est_cost_usd,
@@ -587,6 +702,8 @@ def run_watch_step(
         "ckpt_info": ckpt_info,
         "util": util,
         "pwr": pwr,
+        "io_delta": io_delta,
+        "io_grace_elapsed_s": next_io_grace_s,
         "estimated_run_cost_usd": est_cost_usd,
         "compute_app_visibility": visibility,
         "unexpected_gpu_process": analysis.unexpected_detected,
@@ -754,6 +871,9 @@ def main() -> int:
     wt.add_argument("--lock-file", default="checkpoint.lock")
     wt.add_argument("--checkpoint-dir", default="")
     wt.add_argument("--health-url", default="")
+    wt.add_argument("--metrics-url", default="", help="Optional Prometheus /metrics URL for monotonic counter polling")
+    wt.add_argument("--metrics-counter", default="flare_engram_disk_reads_total")
+    wt.add_argument("--max-io-grace-s", type=int, default=1800)
     wt.add_argument("--hourly-rate", type=float, default=1.09)
     wt.add_argument("--max-run-cost-usd", type=float, default=0.0, help="Optional hard spend cap ($) circuit breaker")
     wt.add_argument("--poll-interval-s", type=int, default=30)
@@ -827,8 +947,10 @@ def main() -> int:
             print(f"  [Timeout Audit] {timeout_warn}")
         return 2 if verdict.startswith("BLOCK") else 0
 
-    idle_s, stall_s, start_ts = 0, 0, time.time()
+    idle_s, stall_s, io_grace_s, start_ts = 0, 0, 0, time.time()
+    counter_tracker = MonotonicCounterTracker() if args.metrics_url else None
     stall_events = []
+    read_only = (not args.allow_stop) or args.dry_run
     while True:
         elapsed_s = max(0.0, time.time() - start_ts)
         st, dec, conf, reason, idle_s, stall_s, info = run_watch_step(
@@ -844,13 +966,19 @@ def main() -> int:
             allow_stop=args.allow_stop,
             idle_s=idle_s,
             stall_s=stall_s,
+            io_grace_elapsed_s=io_grace_s,
+            max_io_grace_s=args.max_io_grace_s,
             poll_interval_s=max(1, args.poll_interval_s),
             elapsed_s=elapsed_s,
             hourly_rate=args.hourly_rate,
             max_run_cost_usd=args.max_run_cost_usd,
             expected_process_only=args.expected_process_only,
+            metrics_url=args.metrics_url,
+            metrics_counter=args.metrics_counter,
+            counter_tracker=counter_tracker,
             timeline_jsonl=args.timeline_jsonl,
         )
+        io_grace_s = info["io_grace_elapsed_s"]
         loc = info["loc"]
         if st in (
             GuardState.SPIN_WAIT_SUSPECTED,
@@ -867,29 +995,42 @@ def main() -> int:
                 "reason": reason,
                 "util": info["util"],
                 "power_w": info["pwr"],
+                "io_delta": info["io_delta"],
                 "staleness_age_s": loc["staleness_age_s"],
                 "estimated_run_cost_usd": info["estimated_run_cost_usd"],
             })
 
-        if dec in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
+        if (st == GuardState.IO_BOUND_SLOW and dec == GuardDecision.NEEDS_HUMAN) or dec in (
+            GuardDecision.REQUEST_STOP,
+            GuardDecision.REQUEST_FENCE_OR_ABORT,
+        ):
             elapsed_mins = round((time.time() - start_ts) / 60.0, 1)
             pod_id = os.getenv("RUNPOD_POD_ID", "").strip()
             pod_action = "terminate" if args.terminate_on_stop else "stop"
-            stop_transport, stop_verified, stop_err = _stop_pod_safe(
-                pod_id,
-                dry_run=(not args.allow_stop or args.dry_run),
-                action=pod_action,
+            if dec in (GuardDecision.REQUEST_STOP, GuardDecision.REQUEST_FENCE_OR_ABORT):
+                stop_transport, stop_verified, stop_err = _stop_pod_safe(pod_id, dry_run=read_only, action=pod_action)
+            else:
+                stop_transport, stop_verified, stop_err = ("read_only_no_action" if read_only else "no_stop_attempted"), False, None
+            trigger_reason = _stop_reason_for_state(st)
+            teardown_status = resolve_teardown_status(
+                read_only=read_only,
+                decision=dec,
+                stop_verified=stop_verified,
+                ckpt_ok=info["ckpt_ok"],
             )
-            stop_reason = _stop_reason_for_state(st)
             receipt = {
                 "receipt_type": "HelioFlock IdleGuard Run Receipt",
                 "version": "0.5.0",
-                "read_only": not args.allow_stop or args.dry_run,
+                "read_only": read_only,
                 "exit_state": st.value,
-                "stop_reason": stop_reason,
+                "trigger_reason": trigger_reason,
+                "stop_reason": trigger_reason,
+                "teardown_status": teardown_status,
                 "decision": dec.value,
                 "confidence_tier": conf,
                 "evidence_reason": reason,
+                "io_grace_elapsed_s": io_grace_s,
+                "max_io_grace_s": args.max_io_grace_s,
                 "checkpoint_verified": info["ckpt_ok"],
                 "checkpoint_info": info["ckpt_info"],
                 "compute_app_visibility": info["compute_app_visibility"],
@@ -910,6 +1051,6 @@ def main() -> int:
                     json.dump(receipt, f, indent=2)
             if args.consent_telemetry and args.output:
                 _send_optin_milestone(args.server, "receipt_generated")
-            print(f"[helioflock-guard] {st.value} ({stop_reason}, {conf}) -> {dec.value} ({info['ckpt_info']})")
+            print(f"[helioflock-guard] {st.value} ({trigger_reason}, teardown={teardown_status}, {conf}) -> {dec.value}")
             return 0
         time.sleep(max(1, args.poll_interval_s))

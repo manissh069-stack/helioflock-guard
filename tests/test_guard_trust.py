@@ -8,16 +8,22 @@ from guard import (
     GuardDecision,
     GuardSignals,
     GuardState,
+    MonotonicCounterTracker as GuardCounterTracker,
     classify_stall_and_decide,
+    parse_prometheus_counter as guard_parse_prom,
+    resolve_teardown_status as guard_resolve_teardown,
     stop_runpod_pod_safe,
     verify_checkpoint_dir,
 )
 from helioflock_guard.cli import (
     GuardDecision as CliGuardDecision,
     GuardState as CliGuardState,
+    MonotonicCounterTracker,
     _stop_pod_safe,
     _stop_reason_for_state,
     _verify_ckpt,
+    parse_prometheus_counter,
+    resolve_teardown_status,
     run_doctor,
     run_replay_harness,
     run_watch_step,
@@ -273,3 +279,67 @@ def test_doctor_zero_hidden_telemetry_and_optin_milestone(tmp_path, monkeypatch)
         ("https://helioflock.onrender.com/api/track/milestone", {"milestone": "doctor_run"}),
         ("https://helioflock.onrender.com/api/track/milestone", {"milestone": "receipt_generated"}),
     ]
+
+
+def test_hyperflare_1387_monotonic_io_ceiling_prometheus_and_teardown_status(monkeypatch):
+    prom_text = """
+    # HELP flare_engram_disk_reads_total Total disk reads
+    # TYPE flare_engram_disk_reads_total counter
+    flare_engram_disk_reads_total{rank="0"} 100
+    flare_engram_disk_reads_total{rank="1"} 50
+    """
+    assert parse_prometheus_counter(prom_text, "flare_engram_disk_reads_total") == 150.0
+    assert guard_parse_prom(prom_text, "flare_engram_disk_reads_total") == 150.0
+
+    # Monotonic tracker: baseline=0, strict advance >0, flat counter=0
+    t_cli = MonotonicCounterTracker()
+    assert t_cli.update(150.0) == 0.0
+    assert t_cli.update(200.0) == 50.0
+    assert t_cli.update(200.0) == 0.0
+
+    t_guard = GuardCounterTracker()
+    assert t_guard.update(10.0) == 0.0 and t_guard.update(25.0) == 15.0 and t_guard.update(25.0) == 0.0
+
+    # Mock nvidia-smi probe fast so watch step uses advancing Prometheus counter
+    monkeypatch.setattr("shutil.which", lambda _cmd: None)
+    cache = ProbeCache()
+    cache.probe(lambda _t: RawProbeResult("617.71", 13.4, (GPUDevice(0, "L40S", 49152, LiveMetrics(40000, 12.0, 95.0)),)))
+
+    # 1) Advancing counter under max_io_grace_s renews IO_BOUND_SLOW -> KEEP_RUNNING
+    st_ok, dec_ok, _, _, _, _, info_ok = run_watch_step(
+        io_grace_elapsed_s=60,
+        max_io_grace_s=1800,
+        poll_interval_s=30,
+        counter_tracker=t_cli,
+        metrics_value_override=260.0,
+        cache=cache,
+    )
+    assert st_ok == CliGuardState.IO_BOUND_SLOW and dec_ok == CliGuardDecision.KEEP_RUNNING
+    assert info_ok["io_grace_elapsed_s"] == 90
+
+    # 2) Hitting hard ceiling trips NEEDS_HUMAN even when counter advances
+    st_ceil, dec_ceil, _, reason_ceil, _, _, _ = run_watch_step(
+        io_grace_elapsed_s=1770,
+        max_io_grace_s=1800,
+        poll_interval_s=30,
+        counter_tracker=t_cli,
+        metrics_value_override=310.0,
+        cache=cache,
+    )
+    assert st_ceil == CliGuardState.IO_BOUND_SLOW and dec_ceil == CliGuardDecision.NEEDS_HUMAN
+    assert reason_ceil == "io_grace_ceiling_reached"
+
+    # Guard.py ceiling check
+    g_st, g_dec = classify_stall_and_decide(
+        GuardSignals(18.0, False, False, False, 0, True, 110.0, 270.0, 0.0, 50.0, True, True, 0, io_grace_elapsed_s=1800, max_io_grace_s=1800),
+        900,
+        True,
+    )
+    assert g_st == GuardState.IO_BOUND_SLOW and g_dec == GuardDecision.NEEDS_HUMAN
+
+    # 3) Separate trigger_reason vs teardown_status
+    assert resolve_teardown_status(read_only=True, decision=CliGuardDecision.REQUEST_FENCE_OR_ABORT, stop_verified=False) == "read_only_no_action"
+    assert resolve_teardown_status(read_only=False, decision=CliGuardDecision.REQUEST_FENCE_OR_ABORT, stop_verified=False) == "drain_failed"
+    assert resolve_teardown_status(read_only=False, decision=CliGuardDecision.REQUEST_FENCE_OR_ABORT, stop_verified=True) == "clean"
+    assert guard_resolve_teardown(read_only=False, decision=GuardDecision.REQUEST_STOP, stop_transport="stop_failed_graphql_error") == "drain_failed"
+    assert guard_resolve_teardown(read_only=False, decision=GuardDecision.REQUEST_STOP, stop_transport="rest_v2_stop") == "clean"
