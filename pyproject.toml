@@ -13,3 +13,6 @@ dependencies = ["httpx>=0.27.0"]
 
 [project.scripts]
 helioflock-guard = "helioflock_guard.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["helioflock_guard*"]
