@@ -4,10 +4,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 DEFAULT_PROBE_TIMEOUT_S = 5.0
 DEFAULT_DOCTOR_BUDGET_S = 10.0
@@ -20,6 +21,93 @@ _UNATTRIBUTED_PROCESS_TOKENS = {
     "[not supported]",
     "[unknown]",
 }
+
+_SENSITIVE_KEY_RE = re.compile(
+    r"^(r2_|aws_|hf_token|hugging_face|admin_key|credential_encryption_key|database_url|runpod_api_key|"
+    r"x-admin-key|x-api-key|x-runpod-key|authorization|.*_api_key$|.*_secret.*$|.*_token$|.*_password$)",
+    re.IGNORECASE,
+)
+_INLINE_SECRET_RES = (
+    (re.compile(r"\b(R2_[A-Z0-9_]+|AWS_[A-Z0-9_]+|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|[A-Z0-9_]+_API_KEY)\s*=\s*[^\s,;]+", re.IGNORECASE), r"\1=[REDACTED]"),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{8,}", re.IGNORECASE), "Bearer [REDACTED]"),
+    (re.compile(r"\bhf_(?:live|trial)_[A-Za-z0-9]{6,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{16,}\b"), "[REDACTED_HF_TOKEN]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), "[REDACTED_KEY]"),
+)
+_PRIVATE_IP_RE = re.compile(
+    r"\b(?:"
+    r"10\.(?:\d{1,3}\.){2}\d{1,3}|"
+    r"192\.168\.\d{1,3}\.\d{1,3}|"
+    r"169\.254\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
+    r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
+    r")\b"
+)
+
+
+def _redact_string(text: str, hostname: str, extra_secrets: Sequence[str], counter: list[int]) -> str:
+    out = text
+    for sec in extra_secrets:
+        if sec and len(sec) >= 6 and sec in out:
+            out = out.replace(sec, "[REDACTED]")
+            counter[0] += 1
+    for rx, repl in _INLINE_SECRET_RES:
+        new_out, n = rx.subn(repl, out)
+        if n:
+            counter[0] += n
+            out = new_out
+    new_out, n_ip = _PRIVATE_IP_RE.subn("[REDACTED_IP]", out)
+    if n_ip:
+        counter[0] += n_ip
+        out = new_out
+    if hostname and len(hostname) >= 3 and hostname not in ("localhost",) and hostname in out:
+        out = out.replace(hostname, "[REDACTED_HOST]")
+        counter[0] += 1
+    return out
+
+
+def redact_receipt_data(obj: Any, *, extra_secrets: Sequence[str] = ()) -> tuple[Any, int]:
+    """
+    Recursively scrubs R2_*, AWS_*, HF_TOKEN, *_API_KEY, private IPs, and hostnames
+    before writing or previewing receipts/failure bundles.
+    Returns (sanitized_obj, redacted_items_count).
+    """
+    hostname = ""
+    try:
+        hostname = socket.gethostname() or ""
+    except Exception:
+        hostname = ""
+
+    env_secrets = [
+        v.strip()
+        for k, v in os.environ.items()
+        if _SENSITIVE_KEY_RE.match(k) and v and len(v.strip()) >= 6
+    ]
+    all_secrets = tuple(dict.fromkeys([*env_secrets, *extra_secrets]))
+    counter = [0]
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            cleaned = {}
+            for k, v in node.items():
+                key_str = str(k)
+                if _SENSITIVE_KEY_RE.match(key_str):
+                    if v not in (None, "", "[REDACTED]"):
+                        counter[0] += 1
+                    cleaned[k] = "[REDACTED]" if v not in (None, "") else v
+                else:
+                    cleaned[k] = _walk(v)
+            return cleaned
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, tuple):
+            return [_walk(item) for item in node]
+        if isinstance(node, str):
+            return _redact_string(node, hostname, all_secrets, counter)
+        return node
+
+    return _walk(obj), counter[0]
 
 
 @dataclass(frozen=True)
@@ -111,12 +199,6 @@ def plan_per_card_vram(
     required_vram_mb: float,
     fixed_gpu_count: Optional[int] = None,
 ) -> PerCardVramPlan:
-    """
-    gpustack#7517 admission invariant:
-    - Fixed GPU count: never silently shrink world_size; fail fast with insufficient_per_card_vram.
-    - Auto-select: drop tightest card(s) and recalculate even slice until all remaining cards fit,
-      preserving original GPU placement order.
-    """
     if required_vram_mb <= 0:
         indices = tuple(range(len(free_vram_mb_per_card)))
         return PerCardVramPlan(True, "fixed_count" if fixed_gpu_count else "auto_select", indices, 0.0, "zero_vram_required")
@@ -135,7 +217,6 @@ def plan_per_card_vram(
     if fixed_gpu_count is not None:
         if fixed_gpu_count <= 0 or len(cards) < fixed_gpu_count:
             return PerCardVramPlan(False, "fixed_count", (), 0.0, "insufficient_per_card_vram")
-        # Pick top fixed_gpu_count by free VRAM, preserve original card order, verify every card holds even share
         chosen = sorted(cards, key=lambda c: (-c[1], c[0]))[:fixed_gpu_count]
         chosen.sort(key=lambda c: c[0])
         share = round(required_vram_mb / float(fixed_gpu_count), 1)
@@ -143,14 +224,12 @@ def plan_per_card_vram(
             return PerCardVramPlan(True, "fixed_count", tuple(idx for idx, _ in chosen), share, "per_card_vram_ok")
         return PerCardVramPlan(False, "fixed_count", (), share, "insufficient_per_card_vram")
 
-    # Auto-select: drop tightest card(s) iteratively until every remaining card fits even share
     remaining = list(cards)
     while remaining:
         share = round(required_vram_mb / float(len(remaining)), 1)
         if all(free_mb >= share for _, free_mb in remaining):
             remaining.sort(key=lambda c: c[0])
             return PerCardVramPlan(True, "auto_select", tuple(idx for idx, _ in remaining), share, "per_card_vram_ok")
-        # Drop the tightest card (lowest free_mb; tie-break higher index)
         tightest = min(remaining, key=lambda c: (c[1], -c[0]))
         remaining.remove(tightest)
 

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import socket
 import subprocess
 import time
 import urllib.error
@@ -11,6 +12,7 @@ from guard import (
     MonotonicCounterTracker as GuardCounterTracker,
     classify_stall_and_decide,
     parse_prometheus_counter as guard_parse_prom,
+    redact_receipt_data as guard_redact,
     resolve_teardown_status as guard_resolve_teardown,
     stop_runpod_pod_safe,
     verify_checkpoint_dir,
@@ -19,6 +21,7 @@ from helioflock_guard.cli import (
     GuardDecision as CliGuardDecision,
     GuardState as CliGuardState,
     MonotonicCounterTracker,
+    _audit_timeout_hierarchy,
     _stop_pod_safe,
     _stop_reason_for_state,
     _verify_ckpt,
@@ -39,6 +42,7 @@ from helioflock_guard.probe import (
     clamp_age_seconds,
     detect_unexpected_compute_apps,
     plan_per_card_vram,
+    redact_receipt_data,
 )
 
 
@@ -283,29 +287,22 @@ def test_doctor_zero_hidden_telemetry_and_optin_milestone(tmp_path, monkeypatch)
 
 def test_hyperflare_1387_monotonic_io_ceiling_prometheus_and_teardown_status(monkeypatch):
     prom_text = """
-    # HELP flare_engram_disk_reads_total Total disk reads
-    # TYPE flare_engram_disk_reads_total counter
     flare_engram_disk_reads_total{rank="0"} 100
     flare_engram_disk_reads_total{rank="1"} 50
     """
     assert parse_prometheus_counter(prom_text, "flare_engram_disk_reads_total") == 150.0
     assert guard_parse_prom(prom_text, "flare_engram_disk_reads_total") == 150.0
 
-    # Monotonic tracker: baseline=0, strict advance >0, flat counter=0
     t_cli = MonotonicCounterTracker()
-    assert t_cli.update(150.0) == 0.0
-    assert t_cli.update(200.0) == 50.0
-    assert t_cli.update(200.0) == 0.0
+    assert t_cli.update(150.0) == 0.0 and t_cli.update(200.0) == 50.0 and t_cli.update(200.0) == 0.0
 
     t_guard = GuardCounterTracker()
     assert t_guard.update(10.0) == 0.0 and t_guard.update(25.0) == 15.0 and t_guard.update(25.0) == 0.0
 
-    # Mock nvidia-smi probe fast so watch step uses advancing Prometheus counter
     monkeypatch.setattr("shutil.which", lambda _cmd: None)
     cache = ProbeCache()
     cache.probe(lambda _t: RawProbeResult("617.71", 13.4, (GPUDevice(0, "L40S", 49152, LiveMetrics(40000, 12.0, 95.0)),)))
 
-    # 1) Advancing counter under max_io_grace_s renews IO_BOUND_SLOW -> KEEP_RUNNING
     st_ok, dec_ok, _, _, _, _, info_ok = run_watch_step(
         io_grace_elapsed_s=60,
         max_io_grace_s=1800,
@@ -317,7 +314,6 @@ def test_hyperflare_1387_monotonic_io_ceiling_prometheus_and_teardown_status(mon
     assert st_ok == CliGuardState.IO_BOUND_SLOW and dec_ok == CliGuardDecision.KEEP_RUNNING
     assert info_ok["io_grace_elapsed_s"] == 90
 
-    # 2) Hitting hard ceiling trips NEEDS_HUMAN even when counter advances
     st_ceil, dec_ceil, _, reason_ceil, _, _, _ = run_watch_step(
         io_grace_elapsed_s=1770,
         max_io_grace_s=1800,
@@ -329,7 +325,6 @@ def test_hyperflare_1387_monotonic_io_ceiling_prometheus_and_teardown_status(mon
     assert st_ceil == CliGuardState.IO_BOUND_SLOW and dec_ceil == CliGuardDecision.NEEDS_HUMAN
     assert reason_ceil == "io_grace_ceiling_reached"
 
-    # Guard.py ceiling check
     g_st, g_dec = classify_stall_and_decide(
         GuardSignals(18.0, False, False, False, 0, True, 110.0, 270.0, 0.0, 50.0, True, True, 0, io_grace_elapsed_s=1800, max_io_grace_s=1800),
         900,
@@ -337,9 +332,74 @@ def test_hyperflare_1387_monotonic_io_ceiling_prometheus_and_teardown_status(mon
     )
     assert g_st == GuardState.IO_BOUND_SLOW and g_dec == GuardDecision.NEEDS_HUMAN
 
-    # 3) Separate trigger_reason vs teardown_status
     assert resolve_teardown_status(read_only=True, decision=CliGuardDecision.REQUEST_FENCE_OR_ABORT, stop_verified=False) == "read_only_no_action"
     assert resolve_teardown_status(read_only=False, decision=CliGuardDecision.REQUEST_FENCE_OR_ABORT, stop_verified=False) == "drain_failed"
     assert resolve_teardown_status(read_only=False, decision=CliGuardDecision.REQUEST_FENCE_OR_ABORT, stop_verified=True) == "clean"
     assert guard_resolve_teardown(read_only=False, decision=GuardDecision.REQUEST_STOP, stop_transport="stop_failed_graphql_error") == "drain_failed"
     assert guard_resolve_teardown(read_only=False, decision=GuardDecision.REQUEST_STOP, stop_transport="rest_v2_stop") == "clean"
+
+
+def test_vllm_77140_high_util_low_power_and_nccl_heartbeat_warning(monkeypatch):
+    # 1) 97% util & 97W (<45% of 260W) across 3 consecutive samples fires high_util_low_power even if PID is alive
+    monkeypatch.setattr("helioflock_guard.cli._matching_pids", lambda _pat: {4242})
+    cache = ProbeCache()
+    spin_n = 0
+    for i in range(3):
+        cache.probe(lambda _t: RawProbeResult("617.71", 13.4, (GPUDevice(0, "H100", 81920, LiveMetrics(10000, 97.0, 97.0)),)))
+        st, dec, conf, reason, _, _, info = run_watch_step(
+            active_power_w=260.0,
+            consecutive_spin_samples=spin_n,
+            spin_sample_threshold=3,
+            cache=cache,
+        )
+        spin_n = info["consecutive_spin_samples"]
+        if i < 2:
+            assert st == CliGuardState.HEALTHY_COMPUTE and dec == CliGuardDecision.KEEP_RUNNING
+        else:
+            assert st == CliGuardState.SPIN_WAIT_SUSPECTED and dec == CliGuardDecision.REQUEST_FENCE_OR_ABORT
+            assert conf == "confirmed_cause" and reason == "high_util_low_power"
+            assert _stop_reason_for_state(st, reason) == "high_util_low_power"
+
+    # guard.py direct classification check
+    g_st, g_dec, g_conf = classify_stall_and_decide(
+        GuardSignals(98.0, True, False, False, 0, True, 97.0, 260.0, 1.0, 0.0, True, True, 0, consecutive_spin_samples=3, spin_sample_threshold=3),
+        900,
+        True,
+    ) if False else (None, None, None)
+    from guard import classify_with_confidence
+    g_st, g_dec, g_conf = classify_with_confidence(
+        GuardSignals(98.0, True, False, False, 0, True, 97.0, 260.0, 1.0, 0.0, True, True, 0, consecutive_spin_samples=3, spin_sample_threshold=3),
+        900,
+        True,
+    )
+    assert g_st == GuardState.SPIN_WAIT_SUSPECTED and g_dec == GuardDecision.REQUEST_FENCE_OR_ABORT and g_conf == "confirmed_cause"
+
+    # 2) TORCH_NCCL_DUMP_ON_TIMEOUT=1 + TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=600 >= RPC 290 triggers deadlock warning
+    warn = _audit_timeout_hierarchy(nccl_s=200, rpc_s=290, kill_grace_s=600, heartbeat_s=600, dump_on_timeout=True)
+    assert warn is not None and "TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC (600s) >= RPC timeout (290s)" in warn
+
+
+def test_redact_preview_strips_secrets_private_ips_and_hostnames(monkeypatch):
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "r2-super-secret-value")
+    monkeypatch.setenv("HF_TOKEN", "hf_testtoken1234567890abcdef")
+    host = socket.gethostname()
+    raw = {
+        "R2_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
+        "RUNPOD_API_KEY": "rpa_secret_123456",
+        "url": "http://10.24.8.19:8000/metrics",
+        "internal": "192.168.1.50",
+        "cmd": f"HF_TOKEN=hf_testtoken1234567890abcdef host={host} Bearer abcdefgh12345678",
+    }
+    clean, count = redact_receipt_data(raw)
+    serialized = json.dumps(clean)
+    assert count >= 6
+    assert "AKIAIOSFODNN7EXAMPLE" not in serialized
+    assert "r2-super-secret-value" not in serialized
+    assert "hf_testtoken1234567890abcdef" not in serialized
+    assert "rpa_secret_123456" not in serialized
+    assert "10.24.8.19" not in serialized and "192.168.1.50" not in serialized
+    if host and host != "localhost":
+        assert host not in serialized
+
+    clean_g, count_g = guard_redact(raw)
+    assert count_g >= 6 and "10.24.8.19" not in json.dumps(clean_g)

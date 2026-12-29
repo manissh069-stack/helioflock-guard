@@ -13,13 +13,82 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 import urllib.request
 
 DEFAULT_PROBE_TIMEOUT_S = 5.0
+
+_SENSITIVE_KEY_RE = re.compile(
+    r"^(r2_|aws_|hf_token|hugging_face|admin_key|credential_encryption_key|database_url|runpod_api_key|"
+    r"x-admin-key|x-api-key|x-runpod-key|authorization|.*_api_key$|.*_secret.*$|.*_token$|.*_password$)",
+    re.IGNORECASE,
+)
+_INLINE_SECRET_RES = (
+    (re.compile(r"\b(R2_[A-Z0-9_]+|AWS_[A-Z0-9_]+|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|[A-Z0-9_]+_API_KEY)\s*=\s*[^\s,;]+", re.IGNORECASE), r"\1=[REDACTED]"),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{8,}", re.IGNORECASE), "Bearer [REDACTED]"),
+    (re.compile(r"\bhf_(?:live|trial)_[A-Za-z0-9]{6,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{16,}\b"), "[REDACTED_HF_TOKEN]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), "[REDACTED_KEY]"),
+)
+_PRIVATE_IP_RE = re.compile(
+    r"\b(?:"
+    r"10\.(?:\d{1,3}\.){2}\d{1,3}|"
+    r"192\.168\.\d{1,3}\.\d{1,3}|"
+    r"169\.254\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
+    r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
+    r")\b"
+)
+
+
+def redact_receipt_data(obj: Any) -> tuple[Any, int]:
+    """Scrub R2_*, AWS_*, HF_TOKEN, *_API_KEY, private IPs, and hostnames before exporting."""
+    try:
+        hostname = socket.gethostname() or ""
+    except Exception:
+        hostname = ""
+    env_secrets = [v.strip() for k, v in os.environ.items() if _SENSITIVE_KEY_RE.match(k) and v and len(v.strip()) >= 6]
+    counter = [0]
+
+    def _clean_str(s: str) -> str:
+        out = s
+        for sec in env_secrets:
+            if sec in out:
+                out = out.replace(sec, "[REDACTED]")
+                counter[0] += 1
+        for rx, repl in _INLINE_SECRET_RES:
+            out, n = rx.subn(repl, out)
+            counter[0] += n
+        out, n_ip = _PRIVATE_IP_RE.subn("[REDACTED_IP]", out)
+        counter[0] += n_ip
+        if hostname and len(hostname) >= 3 and hostname != "localhost" and hostname in out:
+            out = out.replace(hostname, "[REDACTED_HOST]")
+            counter[0] += 1
+        return out
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            res = {}
+            for k, v in node.items():
+                if _SENSITIVE_KEY_RE.match(str(k)):
+                    if v not in (None, "", "[REDACTED]"):
+                        counter[0] += 1
+                    res[k] = "[REDACTED]" if v not in (None, "") else v
+                else:
+                    res[k] = _walk(v)
+            return res
+        if isinstance(node, (list, tuple)):
+            return [_walk(i) for i in node]
+        if isinstance(node, str):
+            return _clean_str(node)
+        return node
+
+    return _walk(obj), counter[0]
 
 
 class GuardState(str, Enum):
@@ -59,6 +128,8 @@ class GuardSignals:
     stale_metrics: bool = False
     io_grace_elapsed_s: int = 0
     max_io_grace_s: int = 1800
+    consecutive_spin_samples: int = 0
+    spin_sample_threshold: int = 3
 
 
 @dataclass(frozen=True)
@@ -102,7 +173,6 @@ class MonotonicCounterTracker:
             self._last_value = value
             return 0.0
         if value <= self._last_value:
-            # Handle process/counter restart cleanly without falsely inflating delta
             self._last_value = value
             return 0.0
         delta = value - self._last_value
@@ -111,7 +181,6 @@ class MonotonicCounterTracker:
 
 
 def parse_prometheus_counter(metrics_text: str, metric_name: str) -> Optional[float]:
-    """Extracts and sums a specific Prometheus counter series without retaining raw labels/logs."""
     if not metrics_text or not metric_name:
         return None
     pattern = re.compile(
@@ -321,6 +390,15 @@ def classify_with_confidence(
         return GuardState.POISONED_ZOMBIE_GROUP, GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT, "probable_cause"
 
     power_ratio = (sig.power_draw_w / sig.active_power_baseline_w) if sig.active_power_baseline_w > 0 else 1.0
+    # vllm#77140 fast high_util_low_power spin-hang signature across N consecutive samples
+    if (
+        sig.gpu_utilization >= 95.0
+        and power_ratio < 0.45
+        and sig.io_delta_bytes <= 0
+        and sig.consecutive_spin_samples >= max(1, sig.spin_sample_threshold)
+    ):
+        return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.REQUEST_FENCE_OR_ABORT, "confirmed_cause"
+
     if sig.gpu_utilization >= 90.0 and power_ratio <= 0.48 and sig.compute_delta <= 0 and sig.io_delta_bytes <= 0:
         if sig.stall_seconds >= stall_fence_s:
             return GuardState.SPIN_WAIT_SUSPECTED, GuardDecision.REQUEST_FENCE_OR_ABORT, "probable_cause"
@@ -369,7 +447,6 @@ def resolve_teardown_status(
     ckpt_ok: bool = True,
     drain_ok: bool = True,
 ) -> str:
-    """Separates trigger_reason from teardown outcome (#1387 drain failure visibility)."""
     if read_only:
         return "read_only_no_action"
     if not ckpt_ok or not drain_ok or decision == GuardDecision.NEEDS_HUMAN:
@@ -509,7 +586,6 @@ def training_process_alive(pattern: str) -> bool:
 
 
 def stop_runpod_pod_safe(pod_id: str, dry_run: bool = False, action: str = "stop") -> str:
-    """Stops/terminates pod via runpodctl -> RunPod REST API v2 (/v2/pods/{id}/action) -> GraphQL fallback."""
     if dry_run or not pod_id:
         return "dry_run" if dry_run else "no_pod_id"
     act = "terminate" if action == "terminate" else "stop"
@@ -586,11 +662,25 @@ def report_consented_outcome(server: str, api_key: str, model_size: str, task_ty
         pass
 
 
+def _write_redacted_receipt(path: str, receipt: dict, redact_preview: bool = False) -> dict:
+    clean_receipt, redacted_count = redact_receipt_data(receipt)
+    if redact_preview:
+        preview = {"redact_preview": True, "redacted_fields_count": redacted_count, "receipt": clean_receipt}
+        print(json.dumps(preview, indent=2))
+        return clean_receipt
+    if path:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(clean_receipt, f, indent=2)
+    return clean_receipt
+
+
 def main():
     p = argparse.ArgumentParser(description="HelioFlock Safe IdleGuard V4.5")
     p.add_argument("--idle-mins", type=int, default=15)
     p.add_argument("--threshold", type=float, default=5.0)
     p.add_argument("--active-power-w", type=float, default=260.0)
+    p.add_argument("--idle-power-ceiling-w", type=float, default=0.0, help="Explicit W ceiling for high_util_low_power (default 45% of --active-power-w)")
+    p.add_argument("--spin-samples", type=int, default=3, help="Consecutive 95%+ util & low-power samples before firing high_util_low_power")
     p.add_argument("--process-pattern", default="train.py")
     p.add_argument("--done-flag", default="training.done")
     p.add_argument("--lock-file", default="checkpoint.lock")
@@ -605,6 +695,7 @@ def main():
     p.add_argument("--allow-stop", action="store_true")
     p.add_argument("--webhook", default="")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--redact-preview", action="store_true", help="Print scrubbed receipt preview to stdout and exit without writing/stopping")
     p.add_argument("--output", default="", help="Optional path to save local receipt.json")
     p.add_argument("--server", default="https://helioflock.onrender.com")
     p.add_argument("--api-key", default="")
@@ -626,8 +717,24 @@ def main():
     signal.signal(signal.SIGTERM, _on_sigterm)
 
     api_key = (args.api_key or os.getenv("HELIOFLOCK_API_KEY", "")).strip()
-    start_ts, idle_seconds, stall_seconds, io_grace_elapsed_s = time.time(), 0, 0, 0
+    start_ts, idle_seconds, stall_seconds, io_grace_elapsed_s, spin_samples = time.time(), 0, 0, 0, 0
     counter_tracker = MonotonicCounterTracker()
+    power_ceiling = args.idle_power_ceiling_w if args.idle_power_ceiling_w > 0 else (0.45 * args.active_power_w)
+
+    if args.redact_preview:
+        snap = get_gpu_telemetry_snapshot()
+        sample = {
+            "state": "redact_preview",
+            "trigger_reason": "redact_preview",
+            "teardown_status": "read_only_no_action",
+            "telemetry_meta": snap.to_report_metadata(),
+            "metrics_url": args.metrics_url,
+            "checkpoint_dir": args.checkpoint_dir,
+            "webhook": args.webhook,
+        }
+        _write_redacted_receipt("", sample, redact_preview=True)
+        return
+
     print(f"[IdleGuard V4.5] Watching GPU (<{args.threshold}% for {args.idle_mins}m, auto_stop={args.allow_stop})", flush=True)
 
     while True:
@@ -651,6 +758,7 @@ def main():
             io_delta = counter_tracker.update(scraped)
 
         compute_delta = 1.0 if alive else 0.0
+        spin_samples = (spin_samples + 1) if (not stale and util >= 95.0 and pwr < power_ceiling and io_delta <= 0) else 0
         io_grace_elapsed_s = (io_grace_elapsed_s + 30) if (compute_delta <= 0 and io_delta > 0) else 0
         idle_seconds = (idle_seconds + 30) if (not stale and 0.0 <= util < args.threshold and not alive and io_delta <= 0) else 0
         stall_seconds = (stall_seconds + 30) if (not stale and util >= 90.0 and args.active_power_w > 0 and pwr <= 0.48 * args.active_power_w) else 0
@@ -660,10 +768,11 @@ def main():
                 util, alive, ckpt_busy, done, idle_seconds, ckpt_ok, pwr, args.active_power_w,
                 compute_delta, io_delta, True, True, stall_seconds, stale_metrics=stale,
                 io_grace_elapsed_s=io_grace_elapsed_s, max_io_grace_s=args.max_io_grace_s,
+                consecutive_spin_samples=spin_samples, spin_sample_threshold=args.spin_samples,
             ),
             args.idle_mins * 60, args.allow_stop,
         )
-        print(f"[IdleGuard V4.5] state={state.value} conf={conf} util={util}% pwr={pwr}W io_delta={io_delta} io_grace={io_grace_elapsed_s}s stale={stale} sigterm={sigterm_received} ckpt={ckpt_info} -> {decision.value}", flush=True)
+        print(f"[IdleGuard V4.5] state={state.value} conf={conf} util={util}% pwr={pwr}W spin_n={spin_samples} io_delta={io_delta} stale={stale} ckpt={ckpt_info} -> {decision.value}", flush=True)
 
         read_only = (not args.allow_stop) or args.dry_run
 
@@ -680,9 +789,7 @@ def main():
                 "checkpoint": ckpt_info,
                 "telemetry_meta": snap.to_report_metadata(),
             }
-            if args.output:
-                with open(args.output, "w", encoding="utf-8") as f:
-                    json.dump(receipt, f, indent=2)
+            _write_redacted_receipt(args.output, receipt)
             send_webhook(args.webhook, f"[HelioFlock IdleGuard] SIGTERM caught without verified R2/local manifest ({ckpt_info}) -> NEEDS_HUMAN.")
             break
 
@@ -699,9 +806,7 @@ def main():
                 "checkpoint": ckpt_info,
                 "telemetry_meta": snap.to_report_metadata(),
             }
-            if args.output:
-                with open(args.output, "w", encoding="utf-8") as f:
-                    json.dump(receipt, f, indent=2)
+            _write_redacted_receipt(args.output, receipt)
             send_webhook(args.webhook, f"[HelioFlock IdleGuard] IO_BOUND_SLOW exceeded max_io_grace_s={args.max_io_grace_s}s -> NEEDS_HUMAN.")
             break
 
@@ -713,11 +818,12 @@ def main():
                 dry_run=read_only,
                 action="terminate" if args.terminate_on_stop else "stop",
             )
+            trigger_reason = "high_util_low_power" if (state == GuardState.SPIN_WAIT_SUSPECTED and spin_samples >= args.spin_samples) else state.value
             teardown_status = resolve_teardown_status(read_only=read_only, decision=decision, stop_transport=stop_transport, ckpt_ok=ckpt_ok)
             receipt = {
                 "state": state.value,
                 "decision": decision.value,
-                "trigger_reason": state.value,
+                "trigger_reason": trigger_reason,
                 "teardown_status": teardown_status,
                 "confidence_tier": conf,
                 "sigterm_received": sigterm_received,
@@ -729,13 +835,11 @@ def main():
                 "telemetry_meta": snap.to_report_metadata(),
                 "estimated_overnight_saved_usd": round(args.hourly_rate * 8.0, 2),
             }
-            if args.output:
-                with open(args.output, "w", encoding="utf-8") as f:
-                    json.dump(receipt, f, indent=2)
+            _write_redacted_receipt(args.output, receipt)
             if args.consent_telemetry and api_key:
                 crash = "other" if state == GuardState.SPIN_WAIT_SUSPECTED else "none"
                 report_consented_outcome(args.server, api_key, args.model_size, args.task_type, args.gpu_name, args.predicted_hours, actual_hrs, args.hourly_rate, args.boot_seconds, crash)
-            send_webhook(args.webhook, f"[HelioFlock IdleGuard] {state.value} ({conf}, teardown={teardown_status}). Action={decision.value}.")
+            send_webhook(args.webhook, f"[HelioFlock IdleGuard] {trigger_reason} ({conf}, teardown={teardown_status}). Action={decision.value}.")
             break
         elif decision == GuardDecision.NEEDS_HUMAN and idle_seconds == 30:
             send_webhook(args.webhook, f"[HelioFlock IdleGuard] Idle check -> NEEDS_HUMAN ({ckpt_info}, done={done}).")

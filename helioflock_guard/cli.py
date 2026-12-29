@@ -26,6 +26,7 @@ from helioflock_guard.probe import (
     format_age_duration,
     plan_per_card_vram,
     query_compute_apps,
+    redact_receipt_data,
     run_nvidia_smi_probe,
     snapshot_to_legacy_dict,
 )
@@ -89,6 +90,9 @@ class MultiAxisSignals:
     max_run_cost_usd: float = 0.0
     io_grace_elapsed_s: int = 0
     max_io_grace_s: int = 1800
+    consecutive_spin_samples: int = 0
+    spin_sample_threshold: int = 3
+    idle_power_ceiling_w: Optional[float] = None
 
 
 class MonotonicCounterTracker:
@@ -273,6 +277,25 @@ def classify_with_evidence(
         )
 
     power_ratio = (sig.power_draw_w / sig.active_power_baseline_w) if sig.active_power_baseline_w > 0 else 1.0
+    low_power_vllm = (
+        sig.power_draw_w < sig.idle_power_ceiling_w
+        if sig.idle_power_ceiling_w is not None
+        else power_ratio < 0.45
+    )
+    # vllm#77140: 95%+ util + low-power floor across N consecutive samples (even when PID is alive)
+    if (
+        sig.gpu_util_pct >= 95.0
+        and low_power_vllm
+        and sig.io_delta_bytes <= 0
+        and sig.consecutive_spin_samples >= max(1, sig.spin_sample_threshold)
+    ):
+        return (
+            GuardState.SPIN_WAIT_SUSPECTED,
+            GuardDecision.REQUEST_FENCE_OR_ABORT,
+            "confirmed_cause",
+            "high_util_low_power",
+        )
+
     if sig.gpu_util_pct >= 90.0 and power_ratio <= 0.48 and sig.compute_delta <= 0 and sig.io_delta_bytes <= 0:
         if sig.stall_seconds >= stall_fence_s:
             return (
@@ -353,7 +376,6 @@ def resolve_teardown_status(
     ckpt_ok: bool = True,
     drain_ok: bool = True,
 ) -> str:
-    """Separates trigger_reason from teardown outcome (#1387 drain failure visibility)."""
     if read_only:
         return "read_only_no_action"
     if not ckpt_ok or not drain_ok or not stop_verified or decision == GuardDecision.NEEDS_HUMAN:
@@ -521,7 +543,9 @@ def _stop_pod_safe(pod_id: str, dry_run: bool = False, action: str = "stop") -> 
     return "no_stop_transport", False, "no_runpodctl_or_RUNPOD_API_KEY"
 
 
-def _stop_reason_for_state(st: GuardState) -> str:
+def _stop_reason_for_state(st: GuardState, evidence_reason: str = "") -> str:
+    if evidence_reason == "high_util_low_power":
+        return "high_util_low_power"
     if st == GuardState.BUDGET_CAP_EXCEEDED:
         return "max_run_cost_usd_reached"
     if st == GuardState.UNEXPECTED_GPU_PROCESS:
@@ -560,22 +584,64 @@ def _check_health_url(url: str, timeout_s: float = 3.0) -> bool:
         return False
 
 
-def _audit_timeout_hierarchy(nccl_s: int, rpc_s: int, kill_grace_s: int) -> Optional[str]:
+def _audit_timeout_hierarchy(
+    nccl_s: int,
+    rpc_s: int,
+    kill_grace_s: int,
+    heartbeat_s: Optional[int] = None,
+    dump_on_timeout: Optional[bool] = None,
+) -> Optional[str]:
+    """Audits NCCL watchdog, heartbeat, RPC, and container kill grace timeouts (vllm#77140)."""
+    hb_s = int(os.getenv("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "600")) if heartbeat_s is None else heartbeat_s
+    dump_enabled = (
+        os.getenv("TORCH_NCCL_DUMP_ON_TIMEOUT", "").strip().lower() in ("1", "true", "yes")
+        if dump_on_timeout is None
+        else dump_on_timeout
+    )
+    warnings: list[str] = []
+    if dump_enabled and rpc_s > 0 and hb_s >= rpc_s:
+        warnings.append(
+            f"FLIGHT RECORDER DEADLOCK RISK: TORCH_NCCL_DUMP_ON_TIMEOUT=1 is set, "
+            f"but TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC ({hb_s}s) >= RPC timeout ({rpc_s}s); "
+            f"process dies before dumping rank traces."
+        )
     if nccl_s > 0 and rpc_s > 0 and nccl_s >= rpc_s:
-        return f"WATCHDOG SHADOWING: TORCH_NCCL_TIMEOUT ({nccl_s}s) >= RPC timeout ({rpc_s}s); engine may exit before NCCL flight-recorder dump."
+        warnings.append(
+            f"WATCHDOG SHADOWING: TORCH_NCCL_TIMEOUT ({nccl_s}s) >= RPC timeout ({rpc_s}s); "
+            f"engine may exit before NCCL flight-recorder dump."
+        )
     if rpc_s > 0 and kill_grace_s > 0 and rpc_s >= kill_grace_s:
-        return f"TIMEOUT ORDER WARN: RPC timeout ({rpc_s}s) >= container kill grace ({kill_grace_s}s)."
-    return None
+        warnings.append(
+            f"TIMEOUT ORDER WARN: RPC timeout ({rpc_s}s) >= container kill grace ({kill_grace_s}s)."
+        )
+    return " | ".join(warnings) if warnings else None
 
 
 def append_timeline_jsonl(path: str, sample: dict) -> None:
     if not path:
         return
+    clean_sample, _ = redact_receipt_data(sample)
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(sample) + "\n")
+        f.write(json.dumps(clean_sample) + "\n")
+
+
+def _emit_receipt(output_path: str, receipt: dict, *, redact_preview: bool = False) -> dict:
+    clean_receipt, redacted_count = redact_receipt_data(receipt)
+    if redact_preview:
+        preview_payload = {
+            "redact_preview": True,
+            "redacted_fields_count": redacted_count,
+            "receipt": clean_receipt,
+        }
+        print(json.dumps(preview_payload, indent=2))
+        return clean_receipt
+    if output_path:
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(clean_receipt, f, indent=2)
+    return clean_receipt
 
 
 def run_watch_step(
@@ -583,6 +649,9 @@ def run_watch_step(
     workload_type: str = "training",
     threshold: float = 5.0,
     active_power_w: float = 260.0,
+    idle_power_ceiling_w: float = 0.0,
+    consecutive_spin_samples: int = 0,
+    spin_sample_threshold: int = 3,
     process_pattern: str = "train.py",
     done_flag: str = "training.done",
     lock_file: str = "checkpoint.lock",
@@ -635,6 +704,13 @@ def run_watch_step(
     )
     est_cost_usd = round((max(0.0, elapsed_s) / 3600.0) * max(0.0, hourly_rate), 4)
 
+    power_ceiling = idle_power_ceiling_w if idle_power_ceiling_w > 0 else (0.45 * active_power_w)
+    next_spin_samples = (
+        consecutive_spin_samples + 1
+        if (not stale_metrics and util is not None and pwr is not None and util >= 95.0 and pwr < power_ceiling and io_delta <= 0)
+        else 0
+    )
+
     compute_delta = 1.0 if alive else 0.0
     next_io_grace_s = (io_grace_elapsed_s + poll_interval_s) if (compute_delta <= 0 and io_delta > 0) else 0
     next_idle_s = (idle_s + poll_interval_s) if (util is not None and 0.0 <= util < threshold and not alive and io_delta <= 0) else 0
@@ -666,6 +742,9 @@ def run_watch_step(
             max_run_cost_usd=max_run_cost_usd,
             io_grace_elapsed_s=next_io_grace_s,
             max_io_grace_s=max_io_grace_s,
+            consecutive_spin_samples=next_spin_samples,
+            spin_sample_threshold=spin_sample_threshold,
+            idle_power_ceiling_w=idle_power_ceiling_w if idle_power_ceiling_w > 0 else None,
         ),
         idle_grace_s=idle_mins * 60,
         auto_stop=allow_stop,
@@ -683,6 +762,7 @@ def run_watch_step(
                 "gpu_util_pct": util,
                 "power_w": pwr,
                 "process_alive": alive,
+                "consecutive_spin_samples": next_spin_samples,
                 "io_counter_delta": io_delta,
                 "io_grace_elapsed_s": next_io_grace_s,
                 "compute_app_visibility": visibility,
@@ -704,6 +784,7 @@ def run_watch_step(
         "pwr": pwr,
         "io_delta": io_delta,
         "io_grace_elapsed_s": next_io_grace_s,
+        "consecutive_spin_samples": next_spin_samples,
         "estimated_run_cost_usd": est_cost_usd,
         "compute_app_visibility": visibility,
         "unexpected_gpu_process": analysis.unexpected_detected,
@@ -718,10 +799,13 @@ def run_doctor(
     nccl_timeout_s: int = int(os.getenv("TORCH_NCCL_TIMEOUT", "300")),
     rpc_timeout_s: int = 290,
     kill_grace_s: int = 600,
+    heartbeat_timeout_s: Optional[int] = None,
+    dump_on_timeout: Optional[bool] = None,
     cache: ProbeCache = DEFAULT_PROBE_CACHE,
     output_path: str = "",
     consent_telemetry: bool = False,
     server: str = "",
+    redact_preview: bool = False,
 ) -> dict:
     start_mono = time.monotonic()
     deadline = start_mono + max(0.1, budget_s)
@@ -735,7 +819,7 @@ def run_doctor(
 
     rem_for_http = deadline - time.monotonic()
     health_ok = _check_health_url(health_url, timeout_s=min(3.0, max(0.1, rem_for_http))) if (health_url and rem_for_http > 0.05) else (not health_url)
-    timeout_warn = _audit_timeout_hierarchy(nccl_timeout_s, rpc_timeout_s, kill_grace_s)
+    timeout_warn = _audit_timeout_hierarchy(nccl_timeout_s, rpc_timeout_s, kill_grace_s, heartbeat_timeout_s, dump_on_timeout)
 
     elapsed_s = round(max(0.0, time.monotonic() - start_mono), 3)
     receipt = {
@@ -759,17 +843,15 @@ def run_doctor(
         "health_ok": health_ok,
         "timeout_warning": timeout_warn,
     }
-    if output_path:
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(receipt, f, indent=2)
-    if consent_telemetry and server:
+    clean_receipt = _emit_receipt(output_path, receipt, redact_preview=redact_preview)
+    if not redact_preview and consent_telemetry and server:
         _send_optin_milestone(server, "doctor_run")
         if output_path:
             _send_optin_milestone(server, "receipt_generated")
-    return receipt
+    return clean_receipt
 
 
-def run_replay_harness(output_path: str = "") -> dict:
+def run_replay_harness(output_path: str = "", redact_preview: bool = False) -> dict:
     scenarios: list[tuple[str, MultiAxisSignals, str, str, Optional[str]]] = [
         ("A_spin_wait_100pct_low_power", MultiAxisSignals(100.0, 94.0, 270.0, 0.0, 0.0, True, True, True, False, False, True, 0, 200), "spin_wait_suspected", "request_fence_or_abort", None),
         ("B_io_bound_slow_prefill", MultiAxisSignals(18.0, 110.0, 270.0, 0.0, 512_000_000.0, True, True, True, False, False, True, 0, 200), "io_bound_slow", "keep_running", None),
@@ -825,11 +907,10 @@ def run_replay_harness(output_path: str = "") -> dict:
         "fixtures_registered": list_fixtures_summary(),
         "cases": results,
     }
-    if output_path:
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(receipt, f, indent=2)
-    print(json.dumps(receipt, indent=2))
-    return receipt
+    clean_receipt = _emit_receipt(output_path, receipt, redact_preview=redact_preview)
+    if not redact_preview:
+        print(json.dumps(clean_receipt, indent=2))
+    return clean_receipt
 
 
 def main() -> int:
@@ -848,6 +929,7 @@ def main() -> int:
     pf.add_argument("--nccl-timeout-s", type=int, default=int(os.getenv("TORCH_NCCL_TIMEOUT", "300")))
     pf.add_argument("--rpc-timeout-s", type=int, default=290)
     pf.add_argument("--kill-grace-s", type=int, default=600)
+    pf.add_argument("--redact-preview", action="store_true", help="Print scrubbed output preview to stdout without writing")
     pf.add_argument("--output", default="", help="Optional path to save preflight.json")
 
     doc = sub.add_parser("doctor", help="Bounded read-only GPU, staleness, checkpoint & timeout health check")
@@ -858,12 +940,15 @@ def main() -> int:
     doc.add_argument("--rpc-timeout-s", type=int, default=290)
     doc.add_argument("--kill-grace-s", type=int, default=600)
     doc.add_argument("--consent-telemetry", action="store_true", help="Optional anonymous milestone opt-in (doctor_run / receipt_generated)")
+    doc.add_argument("--redact-preview", action="store_true", help="Print scrubbed receipt preview to stdout without writing")
     doc.add_argument("--output", default="", help="Optional path to save doctor_receipt.json")
 
     wt = sub.add_parser("watch", help="Workload-aware stall + safe checkpoint-verified watchdog (read-only by default)")
     wt.add_argument("--idle-mins", type=int, default=15)
     wt.add_argument("--threshold", type=float, default=5.0)
     wt.add_argument("--active-power-w", type=float, default=260.0)
+    wt.add_argument("--idle-power-ceiling-w", type=float, default=0.0, help="Explicit W ceiling for high_util_low_power (default 45% of --active-power-w)")
+    wt.add_argument("--spin-samples", type=int, default=3, help="Consecutive 95%+ util & low-power samples before firing high_util_low_power")
     wt.add_argument("--workload-type", default="training", choices=["training", "inference"])
     wt.add_argument("--process-pattern", default="train.py")
     wt.add_argument("--expected-process-only", action="store_true", help="Flag unexpected GPU compute processes outside --process-pattern")
@@ -878,6 +963,7 @@ def main() -> int:
     wt.add_argument("--max-run-cost-usd", type=float, default=0.0, help="Optional hard spend cap ($) circuit breaker")
     wt.add_argument("--poll-interval-s", type=int, default=30)
     wt.add_argument("--timeline-jsonl", default="", help="Optional local JSONL path for zero-secret pilot timeline history")
+    wt.add_argument("--redact-preview", action="store_true", help="Print scrubbed sample receipt preview and exit without stopping")
     wt.add_argument("--output", default="", help="Optional path to save receipt.json")
     wt.add_argument("--consent-telemetry", action="store_true", help="Optional anonymous milestone opt-in (receipt_generated)")
     wt.add_argument("--terminate-on-stop", action="store_true")
@@ -885,11 +971,12 @@ def main() -> int:
     wt.add_argument("--dry-run", action="store_true")
 
     rp = sub.add_parser("replay", help="Run deterministic synthetic stall, NCCL #2506, gpustack#7517 & fixture replay harness")
+    rp.add_argument("--redact-preview", action="store_true", help="Print scrubbed replay preview without writing")
     rp.add_argument("--output", default="", help="Optional path to save replay receipt JSON")
 
     args = p.parse_args()
     if args.cmd == "replay":
-        res = run_replay_harness(args.output)
+        res = run_replay_harness(args.output, redact_preview=args.redact_preview)
         return 0 if res["passed_all_assertions"] else 1
 
     if args.cmd == "doctor":
@@ -903,8 +990,10 @@ def main() -> int:
             output_path=args.output,
             consent_telemetry=args.consent_telemetry,
             server=args.server,
+            redact_preview=args.redact_preview,
         )
-        print(json.dumps(rec, indent=2))
+        if not args.redact_preview:
+            print(json.dumps(rec, indent=2))
         return 0 if rec["gpu_probe_status"] != "unavailable" else 1
 
     if args.cmd == "preflight":
@@ -939,15 +1028,29 @@ def main() -> int:
             "local_gpu": local,
             "telemetry_meta": local["report_metadata"],
         }
-        if args.output:
-            with open(args.output, "w", encoding="utf-8") as f:
-                json.dump(summary, f, indent=2)
-        print(f"[helioflock-guard] {verdict} | VRAM: {d['vram_needed_gb']}GB | Top: {top['label']} (${top['true_total_cost_usd']:.2f} total, p10 {top['p10_runtime_hrs']}h-p90 {top['p90_runtime_hrs']}h)")
-        if timeout_warn:
-            print(f"  [Timeout Audit] {timeout_warn}")
+        _emit_receipt(args.output, summary, redact_preview=args.redact_preview)
+        if not args.redact_preview:
+            print(f"[helioflock-guard] {verdict} | VRAM: {d['vram_needed_gb']}GB | Top: {top['label']} (${top['true_total_cost_usd']:.2f} total, p10 {top['p10_runtime_hrs']}h-p90 {top['p90_runtime_hrs']}h)")
+            if timeout_warn:
+                print(f"  [Timeout Audit] {timeout_warn}")
         return 2 if verdict.startswith("BLOCK") else 0
 
-    idle_s, stall_s, io_grace_s, start_ts = 0, 0, 0, time.time()
+    if args.redact_preview:
+        loc = _local_gpu()
+        sample = {
+            "receipt_type": "HelioFlock IdleGuard Run Receipt",
+            "version": "0.5.0",
+            "read_only": True,
+            "trigger_reason": "redact_preview",
+            "teardown_status": "read_only_no_action",
+            "telemetry_meta": loc["report_metadata"],
+            "metrics_url": args.metrics_url,
+            "checkpoint_dir": args.checkpoint_dir,
+        }
+        _emit_receipt("", sample, redact_preview=True)
+        return 0
+
+    idle_s, stall_s, io_grace_s, spin_samples, start_ts = 0, 0, 0, 0, time.time()
     counter_tracker = MonotonicCounterTracker() if args.metrics_url else None
     stall_events = []
     read_only = (not args.allow_stop) or args.dry_run
@@ -957,6 +1060,9 @@ def main() -> int:
             workload_type=args.workload_type,
             threshold=args.threshold,
             active_power_w=args.active_power_w,
+            idle_power_ceiling_w=args.idle_power_ceiling_w,
+            consecutive_spin_samples=spin_samples,
+            spin_sample_threshold=args.spin_samples,
             process_pattern=args.process_pattern,
             done_flag=args.done_flag,
             lock_file=args.lock_file,
@@ -979,6 +1085,7 @@ def main() -> int:
             timeline_jsonl=args.timeline_jsonl,
         )
         io_grace_s = info["io_grace_elapsed_s"]
+        spin_samples = info["consecutive_spin_samples"]
         loc = info["loc"]
         if st in (
             GuardState.SPIN_WAIT_SUSPECTED,
@@ -1011,7 +1118,7 @@ def main() -> int:
                 stop_transport, stop_verified, stop_err = _stop_pod_safe(pod_id, dry_run=read_only, action=pod_action)
             else:
                 stop_transport, stop_verified, stop_err = ("read_only_no_action" if read_only else "no_stop_attempted"), False, None
-            trigger_reason = _stop_reason_for_state(st)
+            trigger_reason = _stop_reason_for_state(st, reason)
             teardown_status = resolve_teardown_status(
                 read_only=read_only,
                 decision=dec,
@@ -1046,9 +1153,7 @@ def main() -> int:
                 "stall_events": stall_events[-10:],
                 "estimated_overnight_saved_usd": round(args.hourly_rate * 8.0, 2),
             }
-            if args.output:
-                with open(args.output, "w", encoding="utf-8") as f:
-                    json.dump(receipt, f, indent=2)
+            _emit_receipt(args.output, receipt)
             if args.consent_telemetry and args.output:
                 _send_optin_milestone(args.server, "receipt_generated")
             print(f"[helioflock-guard] {st.value} ({trigger_reason}, teardown={teardown_status}, {conf}) -> {dec.value}")
