@@ -11,6 +11,7 @@ from guard import (
     GuardState,
     MonotonicCounterTracker as GuardCounterTracker,
     classify_stall_and_decide,
+    classify_with_confidence,
     parse_prometheus_counter as guard_parse_prom,
     redact_receipt_data as guard_redact,
     resolve_teardown_status as guard_resolve_teardown,
@@ -136,15 +137,16 @@ def test_replay_9_fixtures_and_atomic_manifest_guard(tmp_path):
     assert ok is True and "sha256:" in info
 
 
-def test_watch_timeline_jsonl_records_sanitized_samples(tmp_path):
-    cache = ProbeCache()
-    cache.probe(
+def test_watch_timeline_jsonl_records_sanitized_samples(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "helioflock_guard.cli.run_nvidia_smi_probe",
         lambda _t: RawProbeResult(
             driver_version="617.71",
             cuda_version=13.4,
             devices=(GPUDevice(index=0, name="NVIDIA L40S", total_vram_mb=49152, live=LiveMetrics(40000, 82.0, 235.0)),),
-        )
+        ),
     )
+    cache = ProbeCache()
     tl_path = tmp_path / "pilot_timeline.jsonl"
     st, dec, conf, _, _, _, _ = run_watch_step(
         process_pattern="secret_model_name_should_not_leak.py",
@@ -287,6 +289,8 @@ def test_doctor_zero_hidden_telemetry_and_optin_milestone(tmp_path, monkeypatch)
 
 def test_hyperflare_1387_monotonic_io_ceiling_prometheus_and_teardown_status(monkeypatch):
     prom_text = """
+    # HELP flare_engram_disk_reads_total Total disk reads
+    # TYPE flare_engram_disk_reads_total counter
     flare_engram_disk_reads_total{rank="0"} 100
     flare_engram_disk_reads_total{rank="1"} 50
     """
@@ -300,8 +304,11 @@ def test_hyperflare_1387_monotonic_io_ceiling_prometheus_and_teardown_status(mon
     assert t_guard.update(10.0) == 0.0 and t_guard.update(25.0) == 15.0 and t_guard.update(25.0) == 0.0
 
     monkeypatch.setattr("shutil.which", lambda _cmd: None)
+    monkeypatch.setattr(
+        "helioflock_guard.cli.run_nvidia_smi_probe",
+        lambda _t: RawProbeResult("617.71", 13.4, (GPUDevice(0, "L40S", 49152, LiveMetrics(40000, 12.0, 95.0)),)),
+    )
     cache = ProbeCache()
-    cache.probe(lambda _t: RawProbeResult("617.71", 13.4, (GPUDevice(0, "L40S", 49152, LiveMetrics(40000, 12.0, 95.0)),)))
 
     st_ok, dec_ok, _, _, _, _, info_ok = run_watch_step(
         io_grace_elapsed_s=60,
@@ -340,12 +347,14 @@ def test_hyperflare_1387_monotonic_io_ceiling_prometheus_and_teardown_status(mon
 
 
 def test_vllm_77140_high_util_low_power_and_nccl_heartbeat_warning(monkeypatch):
-    # 1) 97% util & 97W (<45% of 260W) across 3 consecutive samples fires high_util_low_power even if PID is alive
     monkeypatch.setattr("helioflock_guard.cli._matching_pids", lambda _pat: {4242})
+    monkeypatch.setattr(
+        "helioflock_guard.cli.run_nvidia_smi_probe",
+        lambda _t: RawProbeResult("617.71", 13.4, (GPUDevice(0, "H100", 81920, LiveMetrics(10000, 97.0, 97.0)),)),
+    )
     cache = ProbeCache()
     spin_n = 0
     for i in range(3):
-        cache.probe(lambda _t: RawProbeResult("617.71", 13.4, (GPUDevice(0, "H100", 81920, LiveMetrics(10000, 97.0, 97.0)),)))
         st, dec, conf, reason, _, _, info = run_watch_step(
             active_power_w=260.0,
             consecutive_spin_samples=spin_n,
@@ -360,13 +369,6 @@ def test_vllm_77140_high_util_low_power_and_nccl_heartbeat_warning(monkeypatch):
             assert conf == "confirmed_cause" and reason == "high_util_low_power"
             assert _stop_reason_for_state(st, reason) == "high_util_low_power"
 
-    # guard.py direct classification check
-    g_st, g_dec, g_conf = classify_stall_and_decide(
-        GuardSignals(98.0, True, False, False, 0, True, 97.0, 260.0, 1.0, 0.0, True, True, 0, consecutive_spin_samples=3, spin_sample_threshold=3),
-        900,
-        True,
-    ) if False else (None, None, None)
-    from guard import classify_with_confidence
     g_st, g_dec, g_conf = classify_with_confidence(
         GuardSignals(98.0, True, False, False, 0, True, 97.0, 260.0, 1.0, 0.0, True, True, 0, consecutive_spin_samples=3, spin_sample_threshold=3),
         900,
@@ -374,7 +376,6 @@ def test_vllm_77140_high_util_low_power_and_nccl_heartbeat_warning(monkeypatch):
     )
     assert g_st == GuardState.SPIN_WAIT_SUSPECTED and g_dec == GuardDecision.REQUEST_FENCE_OR_ABORT and g_conf == "confirmed_cause"
 
-    # 2) TORCH_NCCL_DUMP_ON_TIMEOUT=1 + TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=600 >= RPC 290 triggers deadlock warning
     warn = _audit_timeout_hierarchy(nccl_s=200, rpc_s=290, kill_grace_s=600, heartbeat_s=600, dump_on_timeout=True)
     assert warn is not None and "TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC (600s) >= RPC timeout (290s)" in warn
 
