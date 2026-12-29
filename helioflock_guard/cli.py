@@ -282,7 +282,6 @@ def classify_with_evidence(
         if sig.idle_power_ceiling_w is not None
         else power_ratio < 0.45
     )
-    # vllm#77140: 95%+ util + low-power floor across N consecutive samples (even when PID is alive)
     if (
         sig.gpu_util_pct >= 95.0
         and low_power_vllm
@@ -929,6 +928,8 @@ def main() -> int:
     pf.add_argument("--nccl-timeout-s", type=int, default=int(os.getenv("TORCH_NCCL_TIMEOUT", "300")))
     pf.add_argument("--rpc-timeout-s", type=int, default=290)
     pf.add_argument("--kill-grace-s", type=int, default=600)
+    pf.add_argument("--nccl-heartbeat-timeout-s", type=int, default=int(os.getenv("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "600")))
+    pf.add_argument("--nccl-dump-on-timeout", action="store_true", default=(os.getenv("TORCH_NCCL_DUMP_ON_TIMEOUT", "").strip().lower() in ("1", "true", "yes")))
     pf.add_argument("--redact-preview", action="store_true", help="Print scrubbed output preview to stdout without writing")
     pf.add_argument("--output", default="", help="Optional path to save preflight.json")
 
@@ -939,6 +940,8 @@ def main() -> int:
     doc.add_argument("--nccl-timeout-s", type=int, default=int(os.getenv("TORCH_NCCL_TIMEOUT", "300")))
     doc.add_argument("--rpc-timeout-s", type=int, default=290)
     doc.add_argument("--kill-grace-s", type=int, default=600)
+    doc.add_argument("--nccl-heartbeat-timeout-s", type=int, default=int(os.getenv("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "600")))
+    doc.add_argument("--nccl-dump-on-timeout", action="store_true", default=(os.getenv("TORCH_NCCL_DUMP_ON_TIMEOUT", "").strip().lower() in ("1", "true", "yes")))
     doc.add_argument("--consent-telemetry", action="store_true", help="Optional anonymous milestone opt-in (doctor_run / receipt_generated)")
     doc.add_argument("--redact-preview", action="store_true", help="Print scrubbed receipt preview to stdout without writing")
     doc.add_argument("--output", default="", help="Optional path to save doctor_receipt.json")
@@ -987,6 +990,8 @@ def main() -> int:
             nccl_timeout_s=args.nccl_timeout_s,
             rpc_timeout_s=args.rpc_timeout_s,
             kill_grace_s=args.kill_grace_s,
+            heartbeat_timeout_s=args.nccl_heartbeat_timeout_s,
+            dump_on_timeout=args.nccl_dump_on_timeout,
             output_path=args.output,
             consent_telemetry=args.consent_telemetry,
             server=args.server,
@@ -1004,7 +1009,13 @@ def main() -> int:
             timeout=10.0,
         ).json()
         verdict = d.get("preflight_verdict", "GO")
-        timeout_warn = _audit_timeout_hierarchy(args.nccl_timeout_s, args.rpc_timeout_s, args.kill_grace_s)
+        timeout_warn = _audit_timeout_hierarchy(
+            args.nccl_timeout_s,
+            args.rpc_timeout_s,
+            args.kill_grace_s,
+            heartbeat_s=args.nccl_heartbeat_timeout_s,
+            dump_on_timeout=args.nccl_dump_on_timeout,
+        )
         if timeout_warn and verdict == "GO":
             verdict = "WARN (WATCHDOG SHADOWING)"
         vram_plan = None

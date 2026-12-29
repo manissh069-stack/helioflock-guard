@@ -390,7 +390,6 @@ def classify_with_confidence(
         return GuardState.POISONED_ZOMBIE_GROUP, GuardDecision.REQUEST_DIAGNOSTIC_SNAPSHOT, "probable_cause"
 
     power_ratio = (sig.power_draw_w / sig.active_power_baseline_w) if sig.active_power_baseline_w > 0 else 1.0
-    # vllm#77140 fast high_util_low_power spin-hang signature across N consecutive samples
     if (
         sig.gpu_utilization >= 95.0
         and power_ratio < 0.45
@@ -739,6 +738,7 @@ def main():
 
     while True:
         snap = get_gpu_telemetry_snapshot()
+        has_live_power = (snap.utilization_pct is not None) and (snap.power_w is not None)
         util = snap.utilization_pct if snap.utilization_pct is not None else -1.0
         pwr = snap.power_w if snap.power_w is not None else 0.0
         stale = snap.status != "fresh"
@@ -758,10 +758,10 @@ def main():
             io_delta = counter_tracker.update(scraped)
 
         compute_delta = 1.0 if alive else 0.0
-        spin_samples = (spin_samples + 1) if (not stale and util >= 95.0 and pwr < power_ceiling and io_delta <= 0) else 0
+        spin_samples = (spin_samples + 1) if (not stale and has_live_power and util >= 95.0 and pwr < power_ceiling and io_delta <= 0) else 0
         io_grace_elapsed_s = (io_grace_elapsed_s + 30) if (compute_delta <= 0 and io_delta > 0) else 0
-        idle_seconds = (idle_seconds + 30) if (not stale and 0.0 <= util < args.threshold and not alive and io_delta <= 0) else 0
-        stall_seconds = (stall_seconds + 30) if (not stale and util >= 90.0 and args.active_power_w > 0 and pwr <= 0.48 * args.active_power_w) else 0
+        idle_seconds = (idle_seconds + 30) if (not stale and snap.utilization_pct is not None and 0.0 <= util < args.threshold and not alive and io_delta <= 0) else 0
+        stall_seconds = (stall_seconds + 30) if (not stale and has_live_power and util >= 90.0 and args.active_power_w > 0 and pwr <= 0.48 * args.active_power_w) else 0
 
         state, decision, conf = classify_with_confidence(
             GuardSignals(
@@ -836,7 +836,7 @@ def main():
                 "estimated_overnight_saved_usd": round(args.hourly_rate * 8.0, 2),
             }
             _write_redacted_receipt(args.output, receipt)
-            if args.consent_telemetry and api_key:
+            if args.consent_telemetry and args.output:
                 crash = "other" if state == GuardState.SPIN_WAIT_SUSPECTED else "none"
                 report_consented_outcome(args.server, api_key, args.model_size, args.task_type, args.gpu_name, args.predicted_hours, actual_hrs, args.hourly_rate, args.boot_seconds, crash)
             send_webhook(args.webhook, f"[HelioFlock IdleGuard] {trigger_reason} ({conf}, teardown={teardown_status}). Action={decision.value}.")
